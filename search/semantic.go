@@ -146,7 +146,7 @@ func (b *Builder[T]) checkMode(s *Searcher, ix *index, dialect db.Dialect) error
 		errs = append(errs, s.noEmbedder(ix, name+" search"))
 	}
 	if s.engine == nil && dialect != db.Postgres && dialect != db.MariaDB {
-		database := map[db.Dialect]string{db.SQLite: "SQLite", db.MySQL: "MySQL"}[dialect]
+		database := map[db.Dialect]string{db.SQLite: "SQLite", db.MySQL: "MySQL", db.SQLServer: "SQL Server"}[dialect]
 		errs = append(errs, fmt.Errorf("search: the `database` engine runs a %s search of `%s` on PostgreSQL with pgvector and on MariaDB 11.7 or later, but the database is %s; use one of them, or set SEARCH_ENGINE to an engine that keeps an index", name, ix.Model, database))
 	}
 

@@ -120,7 +120,7 @@ func (d Dialect) search(search FullText, relevance bool) (string, error) {
 		return "match (" + quoteAll(d, search.Columns) + ") against (?" + mode + ")", nil
 	}
 
-	return "", errors.New("db: full-text search runs on PostgreSQL, MySQL, and MariaDB, not SQLite")
+	return "", fmt.Errorf("db: full-text search runs on PostgreSQL, MySQL, and MariaDB, not %s", databaseName(d))
 }
 
 // tsvector returns PostgreSQL's text search vector of the columns, which a

@@ -47,7 +47,11 @@ func (d *DatabaseDriver) Push(ctx context.Context, queue string, payload []byte,
 // immediately available on queue.
 func (d *DatabaseDriver) PushBulk(ctx context.Context, queue string, payloads [][]byte) error {
 	now := scope.Now(ctx)
-	for chunk := range slices.Chunk(payloads, bulkRows) {
+	batchSize := bulkRows
+	if d.conn != nil && d.conn.Dialect() == db.SQLServer {
+		batchSize = 400
+	}
+	for chunk := range slices.Chunk(payloads, batchSize) {
 		rows := make([]db.Values, len(chunk))
 		for i, payload := range chunk {
 			rows[i] = d.row(queue, payload, now, now)
@@ -98,7 +102,7 @@ func (d *DatabaseDriver) Reserve(ctx context.Context, queues []string) (Reserved
 			err error
 		)
 		switch conn.Dialect() {
-		case db.Postgres, db.SQLite:
+		case db.Postgres, db.SQLite, db.SQLServer:
 			job, err = d.reserveReturning(ctx, conn, queue, now)
 		default:
 			job, err = d.reserveLocked(ctx, conn, queue, now)

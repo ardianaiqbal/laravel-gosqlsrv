@@ -119,7 +119,7 @@ func cloudDatabaseURL(url string) string {
 		return url
 	}
 	switch strings.ToLower(scheme) {
-	case "postgres", "postgresql", "mysql", "mariadb":
+	case "postgres", "postgresql", "mysql", "mariadb", "sqlserver", "mssql":
 	default:
 		return url
 	}

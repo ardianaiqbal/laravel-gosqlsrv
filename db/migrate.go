@@ -354,6 +354,8 @@ func (m Migrator) lock(ctx context.Context) (unlock func(), err error) {
 		// A named lock is server-wide, so its name includes the database.
 		name := "left(concat('laravel_migrations:', database()), 64)"
 		acquire, release = "select get_lock("+name+", 86400)", "select release_lock("+name+")"
+	case SQLServer:
+		acquire = "declare @result int; exec @result = sp_getapplock @Resource = N'laravel_migrations', @LockMode = 'Exclusive', @LockOwner = 'Transaction', @LockTimeout = 86400000; select case when @result >= 0 then 1 else 0 end;"
 	default:
 		return func() {}, nil
 	}
@@ -407,19 +409,31 @@ func CreateDatabase(ctx context.Context, cfg Config, drivers ...Driver) error {
 	if err != nil {
 		return fmt.Errorf("db: the database URL isn't valid: %w", errors.Unwrap(err))
 	}
-	name := strings.TrimPrefix(u.Path, "/")
-	if name == "" {
-		return errors.New("db: the database URL doesn't name a database to create")
-	}
 
+	scheme := strings.ToLower(u.Scheme)
+	name := strings.TrimPrefix(u.Path, "/")
 	server := *u
-	switch strings.ToLower(u.Scheme) {
+	switch scheme {
 	case "postgres", "postgresql":
 		server.Path = "/postgres"
 	case "mysql", "mariadb":
 		server.Path = "/"
+	case "sqlserver", "mssql":
+		q := server.Query()
+		if dbName, key, ok := queryValueFold(q, "database"); ok {
+			name = dbName
+			q.Set(key, "master")
+			server.RawQuery = q.Encode()
+		} else {
+			server.Path = ""
+			q.Set("database", "master")
+			server.RawQuery = q.Encode()
+		}
 	default:
-		return fmt.Errorf("db: Laravel creates PostgreSQL, MySQL, and MariaDB databases, not %s ones", u.Scheme)
+		return fmt.Errorf("db: Laravel creates PostgreSQL, MySQL, MariaDB, and SQL Server databases, not %s ones", u.Scheme)
+	}
+	if name == "" {
+		return errors.New("db: the database URL doesn't name a database to create")
 	}
 
 	serverConfig := cfg
@@ -438,6 +452,16 @@ func CreateDatabase(ctx context.Context, cfg Config, drivers ...Driver) error {
 	}
 
 	return err
+}
+
+func queryValueFold(q url.Values, name string) (val, actualKey string, ok bool) {
+	for k, vals := range q {
+		if strings.EqualFold(k, name) && len(vals) > 0 {
+			return vals[0], k, true
+		}
+	}
+
+	return "", "", false
 }
 
 func reachable(ctx context.Context, cfg Config, drivers []Driver) bool {

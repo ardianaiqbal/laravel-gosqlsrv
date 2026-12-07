@@ -445,8 +445,8 @@ func (b *Blueprint) Index(columns ...string) *Index {
 // PostgreSQL, MySQL, and MariaDB. Calling FullText on SQLite causes the schema
 // operation to return an error.
 func (b *Blueprint) FullText(columns ...string) *Index {
-	if b.dialect == SQLite {
-		b.fail(fmt.Errorf("db: the full-text index on `%s` can't be created: full-text indexes run on PostgreSQL, MySQL, and MariaDB, not SQLite", b.table))
+	if b.dialect == SQLite || b.dialect == SQLServer {
+		b.fail(fmt.Errorf("db: the full-text index on `%s` can't be created: full-text indexes run on PostgreSQL, MySQL, and MariaDB, not %s", b.table, databaseName(b.dialect)))
 	}
 
 	return b.index(fullTextIndex, columns)

@@ -17,6 +17,14 @@ func (b *Blueprint) quote(identifier string) string {
 	return b.dialect.Quote(identifier)
 }
 
+func (b *Blueprint) sqlTable() string {
+	if b.dialect == SQLServer && b.temporary && !strings.HasPrefix(b.table, "#") {
+		return "#" + b.table
+	}
+
+	return b.table
+}
+
 // createSQL returns the statements that create the table: the create table
 // statement, then its indexes, foreign keys, and comments.
 func (b *Blueprint) createSQL() ([]string, error) {
@@ -31,6 +39,8 @@ func (b *Blueprint) createSQL() ([]string, error) {
 	primary := b.primaryKey()
 	if b.mysql() && primary != nil {
 		definitions = append(definitions, "primary key "+b.algorithm(primary)+"("+quoteAll(b.dialect, primary.columns)+")")
+	} else if b.dialect == SQLServer && primary != nil {
+		definitions = append(definitions, "constraint "+b.quote(primary.name)+" primary key ("+quoteAll(b.dialect, primary.columns)+")")
 	}
 	for _, command := range b.commands {
 		if command.kind == addCheck {
@@ -51,10 +61,10 @@ func (b *Blueprint) createSQL() ([]string, error) {
 	}
 
 	create := "create table "
-	if b.temporary {
+	if b.temporary && b.dialect != SQLServer {
 		create = "create temporary table "
 	}
-	sql := create + b.quote(b.table) + " (" + strings.Join(definitions, ", ") + ")"
+	sql := create + b.quote(b.sqlTable()) + " (" + strings.Join(definitions, ", ") + ")"
 	if b.mysql() {
 		sql += b.mysqlTableOptions()
 	}
@@ -77,6 +87,8 @@ func (b *Blueprint) createSQL() ([]string, error) {
 	}
 	if b.comment != nil && b.dialect == Postgres {
 		statements = append(statements, "comment on table "+b.quote(b.table)+" is "+b.literal(*b.comment))
+	} else if b.comment != nil && b.dialect == SQLServer {
+		statements = append(statements, sqlServerCommentSQL(b.sqlTable(), "", b.comment))
 	}
 
 	return statements, nil
@@ -114,13 +126,13 @@ func (b *Blueprint) primaryKey() *Index {
 // PostgreSQL, MySQL, and MariaDB, and for the commands SQLite makes in
 // place.
 func (b *Blueprint) alterSQL(command *schemaCommand) ([]string, error) {
-	table := b.quote(b.table)
+	table := b.quote(b.sqlTable())
 
 	switch command.kind {
 	case addColumn:
 		definition := b.columnSQL(command.column)
 		add := "alter table " + table + " add column "
-		if b.mysql() {
+		if b.mysql() || b.dialect == SQLServer {
 			add = "alter table " + table + " add "
 		}
 
@@ -130,8 +142,15 @@ func (b *Blueprint) alterSQL(command *schemaCommand) ([]string, error) {
 	case changeColumn:
 		return b.changeSQL(command.column)
 	case renameColumn:
+		if b.dialect == SQLServer {
+			return []string{"exec sp_rename " + sqlServerLiteral(table+"."+b.quote(command.name)) + ", " + sqlServerLiteral(command.to) + ", N'COLUMN'"}, nil
+		}
+
 		return []string{"alter table " + table + " rename column " + b.quote(command.name) + " to " + b.quote(command.to)}, nil
 	case dropColumn:
+		if b.dialect == SQLServer {
+			return b.sqlServerDropColumn(command.columns), nil
+		}
 		drop := "drop column "
 		if b.mysql() {
 			drop = "drop "
@@ -150,12 +169,22 @@ func (b *Blueprint) alterSQL(command *schemaCommand) ([]string, error) {
 		if b.mysql() {
 			return []string{"alter table " + table + " drop primary key"}, nil
 		}
+		if b.dialect == SQLServer {
+			obj := sqlServerLiteral(table)
+			return []string{
+				"declare @pk nvarchar(max) = N''; declare @obj int = object_id(" + obj + "); " +
+					"select @pk += N'alter table ' + quotename(object_schema_name(@obj)) + N'.' + quotename(object_name(@obj)) + N' drop constraint ' + quotename(name) + N';' " +
+					"from sys.key_constraints where parent_object_id = @obj and type = 'PK'; exec sp_executesql @pk;",
+			}, nil
+		}
 
 		return []string{"alter table " + table + " drop constraint " + b.quote(b.table+"_pkey")}, nil
 	case dropIndex:
 		switch {
 		case b.mysql():
 			return []string{"alter table " + table + " drop index " + b.quote(command.name)}, nil
+		case b.dialect == SQLServer:
+			return []string{"drop index " + b.quote(command.name) + " on " + table}, nil
 		case b.dialect == Postgres && command.index.kind == uniqueIndex:
 			return []string{"alter table " + table + " drop constraint " + b.quote(command.name)}, nil
 		}
@@ -170,6 +199,9 @@ func (b *Blueprint) alterSQL(command *schemaCommand) ([]string, error) {
 	case renameIndex:
 		if b.mysql() {
 			return []string{"alter table " + table + " rename index " + b.quote(command.name) + " to " + b.quote(command.to)}, nil
+		}
+		if b.dialect == SQLServer {
+			return []string{"exec sp_rename " + sqlServerLiteral(table+"."+b.quote(command.name)) + ", " + sqlServerLiteral(command.to) + ", N'INDEX'"}, nil
 		}
 
 		return []string{"alter index " + b.quote(command.name) + " rename to " + b.quote(command.to)}, nil
@@ -187,6 +219,8 @@ func (b *Blueprint) alterSQL(command *schemaCommand) ([]string, error) {
 			return []string{"comment on table " + table + " is " + b.literal(*b.comment)}, nil
 		case MySQL, MariaDB:
 			return []string{"alter table " + table + " comment = " + b.literal(*b.comment)}, nil
+		case SQLServer:
+			return []string{sqlServerCommentSQL(b.sqlTable(), "", b.comment)}, nil
 		}
 
 		return nil, nil
@@ -196,11 +230,16 @@ func (b *Blueprint) alterSQL(command *schemaCommand) ([]string, error) {
 }
 
 // columnExtras returns the statements a new column needs after the one that
-// adds it: its comment on PostgreSQL, and its starting value.
+// adds it: its comment on PostgreSQL and SQL Server, and its starting value.
 func (b *Blueprint) columnExtras(c *Column) []string {
 	var statements []string
-	if c.comment != nil && b.dialect == Postgres {
-		statements = append(statements, "comment on column "+b.quote(b.table)+"."+b.quote(c.name)+" is "+b.literal(*c.comment))
+	if c.comment != nil {
+		switch b.dialect {
+		case Postgres:
+			statements = append(statements, "comment on column "+b.quote(b.table)+"."+b.quote(c.name)+" is "+b.literal(*c.comment))
+		case SQLServer:
+			statements = append(statements, sqlServerCommentSQL(b.sqlTable(), c.name, c.comment))
+		}
 	}
 	if c.autoIncrement && c.startingValue != 0 {
 		value := strconv.FormatInt(c.startingValue, 10)
@@ -216,12 +255,15 @@ func (b *Blueprint) columnExtras(c *Column) []string {
 }
 
 // changeSQL returns the statements that change a column to its new
-// definition. MySQL redefines the column, and PostgreSQL changes its type,
-// nullability, and default one by one.
+// definition. MySQL redefines the column, and PostgreSQL and SQL Server change
+// its type, nullability, and default one by one.
 func (b *Blueprint) changeSQL(c *Column) ([]string, error) {
-	table := b.quote(b.table)
+	table := b.quote(b.sqlTable())
 	if b.mysql() {
 		return []string{"alter table " + table + " modify " + b.columnSQL(c) + algorithmSQL(b.dialect, c.instant, c.lock)}, nil
+	}
+	if b.dialect == SQLServer {
+		return b.sqlServerChangeSQL(c)
 	}
 
 	if c.generated() {
@@ -307,6 +349,20 @@ func (b *Blueprint) indexSQL(index *Index) ([]string, error) {
 
 		return []string{create + name + " on " + table + " (" + columns + ")"}, nil
 	}
+	if b.dialect == SQLServer {
+		switch index.kind {
+		case plainIndex:
+			return []string{"create index " + name + " on " + table + " (" + columns + ")"}, nil
+		case spatialIndex:
+			return []string{"create spatial index " + name + " on " + table + " (" + columns + ")"}, nil
+		case uniqueIndex:
+			sql := "create unique index " + name + " on " + table + " (" + columns + ")"
+			if filter := b.sqlServerUniqueFilter(index.columns); filter != "" {
+				sql += " where " + filter
+			}
+			return []string{sql}, nil
+		}
+	}
 
 	concurrently := ""
 	if index.online {
@@ -357,15 +413,24 @@ func (b *Blueprint) algorithm(index *Index) string {
 }
 
 func (b *Blueprint) foreignKeySQL(fk *ForeignKey) string {
+	onDelete, onUpdate := fk.onDelete, fk.onUpdate
+	if b.dialect == SQLServer {
+		if onDelete == "restrict" {
+			onDelete = "no action"
+		}
+		if onUpdate == "restrict" {
+			onUpdate = "no action"
+		}
+	}
 	sql := "constraint " + b.quote(fk.name) + " foreign key (" + quoteAll(b.dialect, fk.columns) + ") references " +
 		b.quote(fk.on) + " (" + quoteAll(b.dialect, fk.references) + ")"
-	if fk.onDelete != "" {
-		sql += " on delete " + fk.onDelete
+	if onDelete != "" {
+		sql += " on delete " + onDelete
 	}
-	if fk.onUpdate != "" {
-		sql += " on update " + fk.onUpdate
+	if onUpdate != "" {
+		sql += " on update " + onUpdate
 	}
-	if fk.deferrable && !b.mysql() {
+	if fk.deferrable && !b.mysql() && b.dialect != SQLServer {
 		sql += " deferrable"
 	}
 
@@ -437,6 +502,28 @@ func (b *Blueprint) columnSQL(c *Column) string {
 			sql += " default " + defaultValue
 		}
 		sql += b.collate(c) + b.generatedSQL(c)
+	case SQLServer:
+		if c.generated() {
+			return b.quote(c.name) + b.generatedSQL(c)
+		}
+		sql += b.collate(c)
+		if c.autoIncrement && c.kind.isInteger() && !c.change {
+			if c.startingValue != 0 {
+				sql += fmt.Sprintf(" identity(%d, 1)", c.startingValue)
+			} else {
+				sql += " identity"
+			}
+			if b.primaryKey() == nil {
+				sql += " constraint " + b.quote(b.table+"_pkey") + " primary key"
+			}
+		}
+		sql += nullability(c, true)
+		if hasDefault {
+			sql += " default " + defaultValue
+		}
+		if c.kind == enumColumn {
+			sql += " constraint " + b.quote(b.table+"_"+c.name+"_check") + " " + b.enumCheck(c)
+		}
 	}
 
 	return sql
@@ -459,6 +546,8 @@ func (b *Blueprint) collate(c *Column) string {
 		return ""
 	case b.dialect == Postgres:
 		return " collate " + b.quote(c.collation)
+	case b.dialect == SQLServer:
+		return " collate " + c.collation
 	}
 
 	return " collate " + b.literal(c.collation)
@@ -470,6 +559,8 @@ func (b *Blueprint) generatedSQL(c *Column) string {
 		prefix = " generated always as ("
 	}
 	switch {
+	case c.storedAs != "" && b.dialect == SQLServer:
+		return prefix + c.storedAs + ") persisted"
 	case c.storedAs != "":
 		return prefix + c.storedAs + ") stored"
 	case c.virtualAs != "" && b.dialect == Postgres:
@@ -495,9 +586,16 @@ func (b *Blueprint) defaultSQL(c *Column) (string, bool) {
 	case Expr:
 		return value.SQL, true
 	case bool:
-		sql = "'0'"
-		if value {
-			sql = "'1'"
+		if b.dialect == SQLServer {
+			sql = "0"
+			if value {
+				sql = "1"
+			}
+		} else {
+			sql = "'0'"
+			if value {
+				sql = "'1'"
+			}
 		}
 	case string:
 		sql = b.literal(value)
@@ -522,6 +620,9 @@ func (b *Blueprint) currentDefault(c *Column) string {
 		if b.mysql() {
 			return "(CURDATE())"
 		}
+		if b.dialect == SQLServer {
+			return "cast(sysutcdatetime() as date)"
+		}
 
 		return "CURRENT_DATE"
 	case yearColumn:
@@ -530,6 +631,8 @@ func (b *Blueprint) currentDefault(c *Column) string {
 			return "EXTRACT(YEAR FROM CURRENT_DATE)"
 		case SQLite:
 			return "(CAST(strftime('%Y', 'now') AS INTEGER))"
+		case SQLServer:
+			return "year(sysutcdatetime())"
 		}
 
 		return "(YEAR(CURDATE()))"
@@ -541,6 +644,9 @@ func (b *Blueprint) currentDefault(c *Column) string {
 }
 
 func (b *Blueprint) currentTimestamp(c *Column) string {
+	if b.dialect == SQLServer {
+		return "sysutcdatetime()"
+	}
 	if b.mysql() && c.precision > 0 {
 		return "CURRENT_TIMESTAMP(" + strconv.Itoa(c.precision) + ")"
 	}
@@ -550,7 +656,7 @@ func (b *Blueprint) currentTimestamp(c *Column) string {
 
 // columnType returns the column's type on the blueprint's database.
 func (b *Blueprint) columnType(c *Column) string {
-	pg, sqlite, mysql := b.dialect == Postgres, b.dialect == SQLite, b.mysql()
+	pg, sqlite, mysql, sqlserver := b.dialect == Postgres, b.dialect == SQLite, b.mysql(), b.dialect == SQLServer
 	serial := c.autoIncrement && !c.change
 
 	switch c.kind {
@@ -560,7 +666,7 @@ func (b *Blueprint) columnType(c *Column) string {
 			return "serial"
 		case pg, sqlite:
 			return "integer"
-		case c.kind == mediumIntegerColumn:
+		case c.kind == mediumIntegerColumn && mysql:
 			return "mediumint"
 		}
 
@@ -582,6 +688,11 @@ func (b *Blueprint) columnType(c *Column) string {
 			return "smallint"
 		case sqlite:
 			return "integer"
+		case sqlserver && c.kind == tinyIntegerColumn:
+			if c.unsigned {
+				return "tinyint"
+			}
+			return "smallint"
 		case c.kind == tinyIntegerColumn:
 			return "tinyint"
 		}
@@ -597,6 +708,9 @@ func (b *Blueprint) columnType(c *Column) string {
 		if pg {
 			return "double precision"
 		}
+		if sqlserver {
+			return "float"
+		}
 
 		return "double"
 	case decimalColumn:
@@ -609,17 +723,26 @@ func (b *Blueprint) columnType(c *Column) string {
 		if pg {
 			return "boolean"
 		}
+		if sqlserver {
+			return "bit"
+		}
 
 		return "tinyint(1)"
 	case charColumn:
 		if sqlite {
 			return "varchar"
 		}
+		if sqlserver {
+			return "nchar(" + strconv.Itoa(c.length) + ")"
+		}
 
 		return "char(" + strconv.Itoa(c.length) + ")"
 	case stringColumn:
 		if sqlite {
 			return "varchar"
+		}
+		if sqlserver {
+			return "nvarchar(" + strconv.Itoa(c.length) + ")"
 		}
 
 		return "varchar(" + strconv.Itoa(c.length) + ")"
@@ -629,20 +752,32 @@ func (b *Blueprint) columnType(c *Column) string {
 			return "varchar(255)"
 		case mysql:
 			return "tinytext"
+		case sqlserver:
+			return "nvarchar(255)"
 		}
 
 		return "text"
 	case textColumn:
+		if sqlserver {
+			return "nvarchar(max)"
+		}
+
 		return "text"
 	case mediumTextColumn:
 		if mysql {
 			return "mediumtext"
+		}
+		if sqlserver {
+			return "nvarchar(max)"
 		}
 
 		return "text"
 	case longTextColumn:
 		if mysql {
 			return "longtext"
+		}
+		if sqlserver {
+			return "nvarchar(max)"
 		}
 
 		return "text"
@@ -652,12 +787,17 @@ func (b *Blueprint) columnType(c *Column) string {
 			return "enum(" + b.enumValues(c) + ")"
 		case pg:
 			return "varchar(255) " + b.enumCheck(c)
+		case sqlserver:
+			return "nvarchar(255)"
 		}
 
 		return "varchar " + b.enumCheck(c)
 	case jsonColumn:
 		if sqlite {
 			return "text"
+		}
+		if sqlserver {
+			return "nvarchar(max)"
 		}
 
 		return "json"
@@ -667,6 +807,8 @@ func (b *Blueprint) columnType(c *Column) string {
 			return "jsonb"
 		case sqlite:
 			return "text"
+		case sqlserver:
+			return "nvarchar(max)"
 		}
 
 		return "json"
@@ -678,7 +820,7 @@ func (b *Blueprint) columnType(c *Column) string {
 			return "time(" + strconv.Itoa(c.precision) + ") with time zone"
 		case pg:
 			return "time(" + strconv.Itoa(c.precision) + ") without time zone"
-		case mysql && c.precision > 0:
+		case (mysql || sqlserver) && c.precision > 0:
 			return "time(" + strconv.Itoa(c.precision) + ")"
 		}
 
@@ -689,6 +831,8 @@ func (b *Blueprint) columnType(c *Column) string {
 			return "timestamp(" + strconv.Itoa(c.precision) + ") without time zone"
 		case sqlite:
 			return "datetime"
+		case sqlserver:
+			return "datetime2(" + strconv.Itoa(c.precision) + ")"
 		case c.precision > 0:
 			return "datetime(" + strconv.Itoa(c.precision) + ")"
 		}
@@ -698,16 +842,21 @@ func (b *Blueprint) columnType(c *Column) string {
 		if mysql {
 			return "year"
 		}
+		if sqlserver {
+			return "int"
+		}
 
 		return "integer"
 	case binaryColumn:
 		switch {
 		case pg:
 			return "bytea"
-		case mysql && c.length > 0 && c.fixed:
+		case (mysql || sqlserver) && c.length > 0 && c.fixed:
 			return "binary(" + strconv.Itoa(c.length) + ")"
-		case mysql && c.length > 0:
+		case (mysql || sqlserver) && c.length > 0:
 			return "varbinary(" + strconv.Itoa(c.length) + ")"
+		case sqlserver:
+			return "varbinary(max)"
 		}
 
 		return "blob"
@@ -715,7 +864,7 @@ func (b *Blueprint) columnType(c *Column) string {
 		switch {
 		case pg:
 			return "uuid"
-		case mysql:
+		case mysql, sqlserver:
 			return "char(36)"
 		}
 
@@ -726,6 +875,8 @@ func (b *Blueprint) columnType(c *Column) string {
 			return "inet"
 		case mysql:
 			return "varchar(45)"
+		case sqlserver:
+			return "nvarchar(45)"
 		}
 
 		return "varchar"
@@ -752,6 +903,8 @@ func (b *Blueprint) columnType(c *Column) string {
 			return "macaddr"
 		case mysql:
 			return "varchar(17)"
+		case sqlserver:
+			return "nvarchar(17)"
 		}
 
 		return "varchar"
@@ -776,9 +929,163 @@ func (b *Blueprint) enumCheck(c *Column) string {
 // literal returns text as a quoted SQL string. MySQL reads a backslash in a
 // string as an escape, so it gets one too.
 func (b *Blueprint) literal(text string) string {
+	if b.dialect == SQLServer {
+		return sqlServerLiteral(text)
+	}
 	if b.mysql() {
 		text = strings.ReplaceAll(text, `\`, `\\`)
 	}
 
 	return "'" + strings.ReplaceAll(text, "'", "''") + "'"
+}
+
+func sqlServerLiteral(text string) string {
+	return "N'" + strings.ReplaceAll(text, "'", "''") + "'"
+}
+
+func sqlServerSplitTable(table string) (schemaName, tableName string) {
+	if s, t, ok := strings.Cut(table, "."); ok {
+		return s, t
+	}
+
+	return "", table
+}
+
+func sqlServerCommentSQL(table, column string, comment *string) string {
+	schemaName, tableName := sqlServerSplitTable(table)
+	quotedTable := SQLServer.Quote(table)
+	schemaExpr := "schema_name()"
+	if schemaName != "" {
+		schemaExpr = sqlServerLiteral(schemaName)
+	}
+
+	var sb strings.Builder
+	sb.WriteString("declare @obj int = object_id(")
+	sb.WriteString(sqlServerLiteral(quotedTable))
+	sb.WriteString("); declare @scm sysname = ")
+	sb.WriteString(schemaExpr)
+	sb.WriteString("; ")
+
+	minorExpr := "0"
+	level2Check := ""
+	level2Proc := ""
+	if column != "" {
+		colLit := sqlServerLiteral(column)
+		minorExpr = "columnproperty(@obj, " + colLit + ", 'ColumnId')"
+		level2Check = ""
+		level2Proc = ", @level2type = N'COLUMN', @level2name = " + colLit
+	}
+	_ = level2Check
+
+	existsCond := "exists (select 1 from sys.extended_properties where major_id = @obj and minor_id = " + minorExpr + " and name = N'MS_Description')"
+	baseArgs := "@name = N'MS_Description', @level0type = N'SCHEMA', @level0name = @scm, @level1type = N'TABLE', @level1name = " + sqlServerLiteral(tableName) + level2Proc
+
+	if comment == nil {
+		sb.WriteString("if ")
+		sb.WriteString(existsCond)
+		sb.WriteString(" exec sys.sp_dropextendedproperty ")
+		sb.WriteString(baseArgs)
+		sb.WriteByte(';')
+		return sb.String()
+	}
+
+	valLit := sqlServerLiteral(*comment)
+	sb.WriteString("if ")
+	sb.WriteString(existsCond)
+	sb.WriteString(" exec sys.sp_updateextendedproperty @value = ")
+	sb.WriteString(valLit)
+	sb.WriteString(", ")
+	sb.WriteString(baseArgs)
+	sb.WriteString(" else exec sys.sp_addextendedproperty @value = ")
+	sb.WriteString(valLit)
+	sb.WriteString(", ")
+	sb.WriteString(baseArgs)
+	sb.WriteByte(';')
+
+	return sb.String()
+}
+
+func (b *Blueprint) sqlServerChangeSQL(c *Column) ([]string, error) {
+	if c.generated() {
+		return nil, fmt.Errorf("db: SQL Server can't change `%s` to a generated column: drop the column and add it again", c.name)
+	}
+	table := b.quote(b.sqlTable())
+	tableLit := sqlServerLiteral(table)
+	colLit := sqlServerLiteral(c.name)
+	checkName := b.table + "_" + c.name + "_check"
+
+	var stmts []string
+	stmts = append(stmts,
+		"declare @df nvarchar(max) = N''; declare @obj int = object_id("+tableLit+"); "+
+			"select @df += N'alter table ' + quotename(object_schema_name(@obj)) + N'.' + quotename(object_name(@obj)) + N' drop constraint ' + quotename(name) + N';' "+
+			"from sys.default_constraints where parent_object_id = @obj and parent_column_id = columnproperty(@obj, "+colLit+", 'ColumnId'); "+
+			"select @df += N'alter table ' + quotename(object_schema_name(@obj)) + N'.' + quotename(object_name(@obj)) + N' drop constraint ' + quotename(name) + N';' "+
+			"from sys.check_constraints where parent_object_id = @obj and name = "+sqlServerLiteral(checkName)+"; "+
+			"exec sp_executesql @df;",
+	)
+	stmts = append(stmts,
+		"alter table "+table+" alter column "+b.quote(c.name)+" "+b.columnType(c)+b.collate(c)+nullability(c, true),
+	)
+	if c.kind == enumColumn {
+		stmts = append(stmts, "alter table "+table+" add constraint "+b.quote(checkName)+" "+b.enumCheck(c))
+	}
+	if value, ok := b.defaultSQL(c); ok {
+		stmts = append(stmts, "alter table "+table+" add default "+value+" for "+b.quote(c.name))
+	}
+	stmts = append(stmts, sqlServerCommentSQL(b.sqlTable(), c.name, c.comment))
+
+	return stmts, nil
+}
+
+func (b *Blueprint) sqlServerDropColumn(columns []string) []string {
+	table := b.quote(b.sqlTable())
+	tableLit := sqlServerLiteral(table)
+	colLits := make([]string, len(columns))
+	for i, col := range columns {
+		colLits[i] = sqlServerLiteral(col)
+	}
+	inList := strings.Join(colLits, ", ")
+
+	cleanup := "declare @sql nvarchar(max) = N''; declare @obj int = object_id(" + tableLit + "); " +
+		"select @sql += N'alter table ' + quotename(object_schema_name(@obj)) + N'.' + quotename(object_name(@obj)) + N' drop constraint ' + quotename(d.name) + N';' " +
+		"from sys.default_constraints d join sys.columns c on c.object_id = d.parent_object_id and c.column_id = d.parent_column_id " +
+		"where d.parent_object_id = @obj and c.name in (" + inList + "); " +
+		"select @sql += N'alter table ' + quotename(object_schema_name(@obj)) + N'.' + quotename(object_name(@obj)) + N' drop constraint ' + quotename(cc.name) + N';' " +
+		"from sys.check_constraints cc where cc.parent_object_id = @obj and (" +
+		"exists (select 1 from sys.columns c where c.object_id = @obj and c.column_id = cc.parent_column_id and c.name in (" + inList + ")) or " +
+		"exists (select 1 from sys.sql_expression_dependencies dep join sys.columns c on c.object_id = dep.referenced_id and c.column_id = dep.referenced_minor_id where dep.referencing_id = cc.object_id and dep.referenced_id = @obj and c.name in (" + inList + "))" +
+		"); " +
+		"select @sql += case when i.is_unique_constraint = 1 " +
+		"then N'alter table ' + quotename(object_schema_name(@obj)) + N'.' + quotename(object_name(@obj)) + N' drop constraint ' + quotename(i.name) + N';' " +
+		"else N'drop index ' + quotename(i.name) + N' on ' + quotename(object_schema_name(@obj)) + N'.' + quotename(object_name(@obj)) + N';' end " +
+		"from sys.indexes i join sys.index_columns ic on ic.object_id = i.object_id and ic.index_id = i.index_id " +
+		"join sys.columns c on c.object_id = ic.object_id and c.column_id = ic.column_id " +
+		"where i.object_id = @obj and i.is_primary_key = 0 and c.name in (" + inList + ") group by i.name, i.is_unique_constraint; " +
+		"exec sp_executesql @sql;"
+
+	return []string{
+		cleanup,
+		"alter table " + table + " drop column " + quoteAll(SQLServer, columns),
+	}
+}
+
+func (b *Blueprint) sqlServerUniqueFilter(columns []string) string {
+	var preds []string
+	for _, col := range columns {
+		if b.isNullableColumn(col) {
+			preds = append(preds, b.quote(col)+" is not null")
+		}
+	}
+
+	return strings.Join(preds, " and ")
+}
+
+func (b *Blueprint) isNullableColumn(name string) bool {
+	for _, cmd := range b.commands {
+		if (cmd.kind == addColumn || cmd.kind == changeColumn) && cmd.column != nil && cmd.column.name == name {
+			return cmd.column.nullable
+		}
+	}
+
+	return false
 }

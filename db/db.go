@@ -1,5 +1,5 @@
-// Package db runs database queries on PostgreSQL, MySQL, MariaDB, and SQLite
-// on top of [database/sql].
+// Package db runs database queries on PostgreSQL, MySQL, MariaDB, SQLite, and
+// SQL Server on top of [database/sql].
 //
 // Top-level functions such as [Table], [Select], [SelectOne], [Exec], and
 // [Transaction] run against the connection carried by their context, whether
@@ -26,8 +26,9 @@
 // connection configures its session time zone to UTC so database defaults like
 // CURRENT_TIMESTAMP match the timestamps your application writes.
 //
-// Database drivers live in their own subpackages (db/postgres, db/mysql, and
-// db/sqlite) so your binary only compiles the drivers you register.
+// Database drivers live in their own subpackages (db/postgres, db/mysql,
+// db/sqlite, and external drivers such as sqlserver) so your binary only
+// compiles the drivers you register.
 package db
 
 import (
@@ -64,6 +65,8 @@ const (
 	MariaDB
 	// SQLite is the SQLite dialect.
 	SQLite
+	// SQLServer is the Microsoft SQL Server dialect.
+	SQLServer
 )
 
 // String returns the lowercase name of the dialect, such as "postgres" or
@@ -78,6 +81,8 @@ func (d Dialect) String() string {
 		return "mariadb"
 	case SQLite:
 		return "sqlite"
+	case SQLServer:
+		return "sqlserver"
 	}
 
 	return fmt.Sprintf("Dialect(%d)", int(d))

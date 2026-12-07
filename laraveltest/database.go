@@ -434,6 +434,21 @@ func testDatabaseURL(t testing.TB, database config.Database, env *config.Env, ex
 	if err != nil {
 		t.Fatalf("laraveltest: DATABASE_URL isn't a URL: %v", err)
 	}
+	if scheme := strings.ToLower(u.Scheme); scheme == "sqlserver" || scheme == "mssql" {
+		q := u.Query()
+		for k, vals := range q {
+			if strings.EqualFold(k, "database") && len(vals) > 0 {
+				if vals[0] == "" {
+					t.Fatalf("laraveltest: DATABASE_URL names no database, so RefreshDatabase can't name a test database beside it: add one, such as sqlserver://sa@127.0.0.1:1433/laravel")
+				}
+				if !strings.HasSuffix(vals[0], "_test") {
+					q.Set(k, vals[0]+"_test")
+					u.RawQuery = q.Encode()
+				}
+				return u.String(), false
+			}
+		}
+	}
 	// Without a name, the server would pick a database, such as the
 	// development one.
 	switch name := strings.TrimPrefix(u.Path, "/"); {
@@ -625,6 +640,16 @@ func claim(ctx context.Context, base string, want build, drivers []db.Driver) (c
 // laravel_test_1.
 func numbered(base string, n int) string {
 	u, _ := url.Parse(base)
+	if scheme := strings.ToLower(u.Scheme); scheme == "sqlserver" || scheme == "mssql" {
+		q := u.Query()
+		for k, vals := range q {
+			if strings.EqualFold(k, "database") && len(vals) > 0 {
+				q.Set(k, fmt.Sprintf("%s_%d", vals[0], n))
+				u.RawQuery = q.Encode()
+				return u.String()
+			}
+		}
+	}
 	u.Path = fmt.Sprintf("%s_%d", u.Path, n)
 
 	return u.String()
@@ -644,6 +669,8 @@ func hold(ctx context.Context, copyURL string, drivers []db.Driver) (*db.DB, err
 	case db.Postgres:
 		// Advisory locks belong to the database they're taken in.
 		claimed, err = holder.SelectOne[bool](ctx, fmt.Sprintf("select pg_try_advisory_lock(%d)", copyLock))
+	case db.SQLServer:
+		claimed, err = holder.SelectOne[bool](ctx, "declare @result int; exec @result = sp_getapplock @Resource = N'laraveltest', @LockMode = 'Exclusive', @LockOwner = 'Session', @LockTimeout = 0; select case when @result >= 0 then cast(1 as bit) else cast(0 as bit) end;")
 	default:
 		// Named locks are server-wide, so the name includes the database.
 		claimed, err = holder.SelectOne[bool](ctx, "select get_lock(left(concat('laraveltest:', database()), 64), 0) = 1")

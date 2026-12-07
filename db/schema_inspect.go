@@ -3,6 +3,7 @@ package db
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 )
@@ -106,6 +107,7 @@ func (s *SchemaBuilder) Tables(ctx context.Context) ([]TableInfo, error) {
 			"where table_schema = database() and table_type in ('BASE TABLE', 'SYSTEM VERSIONED') order by table_name",
 		SQLite: `select name, schema from pragma_table_list where schema = 'main' and type in ('table', 'virtual')
 			and name not like 'sqlite\_%' escape '\' order by name`,
+		SQLServer: "select t.name as name, schema_name(t.schema_id) as [schema] from sys.tables t where t.schema_id = schema_id() order by t.name",
 	}[s.dialect()]
 
 	return s.db.Select[TableInfo](ctx, query)
@@ -119,6 +121,8 @@ func (s *SchemaBuilder) Views(ctx context.Context) ([]ViewInfo, error) {
 		MySQL: "select table_name as `name`, table_schema as `schema`, view_definition as `definition` " +
 			"from information_schema.views where table_schema = database() order by table_name",
 		SQLite: "select name, 'main' as schema, sql as definition from sqlite_master where type = 'view' order by name",
+		SQLServer: "select v.name as name, schema_name(v.schema_id) as [schema], m.definition as definition from sys.views v " +
+			"join sys.sql_modules m on m.object_id = v.object_id where v.schema_id = schema_id() order by v.name",
 	}[s.dialect()]
 
 	return s.db.Select[ViewInfo](ctx, query)
@@ -155,6 +159,54 @@ func (s *SchemaBuilder) Columns(ctx context.Context, table string) ([]ColumnInfo
 		return s.db.Select[ColumnInfo](ctx, "select column_name as `name`, column_type as `type`, (is_nullable = 'YES') as `nullable`, "+
 			"column_default as `default`, (extra like '%auto_increment%') as `auto_increment`, column_comment as `comment` "+
 			"from information_schema.columns where table_schema = database() and table_name = ? order by ordinal_position", table)
+	case SQLServer:
+		schemaName, tableName := sqlServerSplitTable(table)
+		schemaExpr := "schema_name()"
+		args := []any{tableName}
+		if schemaName != "" {
+			schemaExpr = "?"
+			args = append(args, schemaName)
+		}
+		type sqlColRow struct {
+			Name          string
+			TypeName      string
+			MaxLength     int
+			Precision     int
+			Scale         int
+			Nullable      bool
+			Default       *string
+			AutoIncrement bool
+			Comment       string
+		}
+		rows, err := s.db.Select[sqlColRow](ctx,
+			"select col.name as name, type.name as type_name, col.max_length as max_length, "+
+				"col.precision as precision, col.scale as scale, cast(col.is_nullable as bit) as nullable, "+
+				"def.definition as [default], cast(col.is_identity as bit) as auto_increment, "+
+				"coalesce(cast(prop.value as nvarchar(max)), N'') as comment "+
+				"from sys.columns col "+
+				"join sys.types type on col.user_type_id = type.user_type_id "+
+				"join sys.objects obj on col.object_id = obj.object_id "+
+				"join sys.schemas scm on obj.schema_id = scm.schema_id "+
+				"left join sys.default_constraints def on col.default_object_id = def.object_id and col.object_id = def.parent_object_id "+
+				"left join sys.extended_properties prop on obj.object_id = prop.major_id and col.column_id = prop.minor_id and prop.name = N'MS_Description' "+
+				"where obj.type in ('U', 'V') and obj.name = ? and scm.name = "+schemaExpr+" order by col.column_id",
+			args...,
+		)
+		if err != nil {
+			return nil, err
+		}
+		columns := make([]ColumnInfo, len(rows))
+		for i, r := range rows {
+			columns[i] = ColumnInfo{
+				Name:          r.Name,
+				Type:          sqlServerFormatType(r.TypeName, r.MaxLength, r.Precision, r.Scale),
+				Nullable:      r.Nullable,
+				Default:       r.Default,
+				AutoIncrement: r.AutoIncrement,
+				Comment:       r.Comment,
+			}
+		}
+		return columns, nil
 	default:
 		return s.db.Select[ColumnInfo](ctx, `select name, type, ("notnull" = 0) as nullable, dflt_value as "default",
 			(pk = 1 and lower(type) = 'integer' and (select sql from sqlite_master where type = 'table' and name = ? collate nocase) like '%autoincrement%') as auto_increment,
@@ -184,6 +236,45 @@ func (s *SchemaBuilder) Indexes(ctx context.Context, table string) ([]IndexInfo,
 		rows, err = s.db.Select[indexRow](ctx, "select index_name as `name`, group_concat(column_name order by seq_in_index separator ',') as `columns`, "+
 			"(min(non_unique) = 0) as `unique`, (index_name = 'PRIMARY') as `primary` from information_schema.statistics "+
 			"where table_schema = database() and table_name = ? group by index_name order by index_name", table)
+	case SQLServer:
+		schemaName, tableName := sqlServerSplitTable(table)
+		schemaExpr := "schema_name()"
+		args := []any{tableName}
+		if schemaName != "" {
+			schemaExpr = "?"
+			args = append(args, schemaName)
+		}
+		type sqlIndexRow struct {
+			Name    string
+			ColName string
+			Unique  bool
+			Primary bool
+		}
+		raw, err := s.db.Select[sqlIndexRow](ctx,
+			"select idx.name as name, col.name as col_name, cast(idx.is_unique as bit) as [unique], cast(idx.is_primary_key as bit) as [primary] "+
+				"from sys.indexes idx "+
+				"join sys.objects obj on idx.object_id = obj.object_id "+
+				"join sys.schemas scm on obj.schema_id = scm.schema_id "+
+				"join sys.index_columns idxcol on idx.object_id = idxcol.object_id and idx.index_id = idxcol.index_id "+
+				"join sys.columns col on idxcol.object_id = col.object_id and idxcol.column_id = col.column_id "+
+				"where obj.type = 'U' and idx.type > 0 and idxcol.is_included_column = 0 and obj.name = ? and scm.name = "+schemaExpr+" "+
+				"order by idx.name, idxcol.key_ordinal",
+			args...,
+		)
+		if err != nil {
+			return nil, err
+		}
+		var indexes []IndexInfo
+		byName := make(map[string]int)
+		for _, r := range raw {
+			if i, ok := byName[r.Name]; ok {
+				indexes[i].Columns = append(indexes[i].Columns, r.ColName)
+				continue
+			}
+			byName[r.Name] = len(indexes)
+			indexes = append(indexes, IndexInfo{Name: r.Name, Columns: []string{r.ColName}, Unique: r.Unique, Primary: r.Primary})
+		}
+		return indexes, nil
 	default:
 		rows, err = s.db.Select[indexRow](ctx, `select l.name as name, coalesce((select group_concat(name, ',') from
 			(select name from pragma_index_info(l.name) order by seqno)), '') as columns, l."unique" as "unique", (l.origin = 'pk') as "primary"
@@ -286,6 +377,61 @@ func (s *SchemaBuilder) ForeignKeys(ctx context.Context, table string) ([]Foreig
 			"where kc.table_schema = database() and kc.table_name = ? and kc.referenced_table_name is not null "+
 			"group by kc.constraint_name, kc.referenced_table_schema, kc.referenced_table_name, rc.update_rule, rc.delete_rule "+
 			"order by kc.constraint_name", table)
+	case SQLServer:
+		schemaName, tableName := sqlServerSplitTable(table)
+		schemaExpr := "schema_name()"
+		args := []any{tableName}
+		if schemaName != "" {
+			schemaExpr = "?"
+			args = append(args, schemaName)
+		}
+		type sqlFKRow struct {
+			Name          string
+			ColName       string
+			ForeignSchema string
+			ForeignTable  string
+			ForeignCol    string
+			OnUpdate      string
+			OnDelete      string
+		}
+		raw, err := s.db.Select[sqlFKRow](ctx,
+			"select fk.name as name, lc.name as col_name, fs.name as foreign_schema, ft.name as foreign_table, fc.name as foreign_col, "+
+				"lower(replace(fk.update_referential_action_desc, '_', ' ')) as on_update, "+
+				"lower(replace(fk.delete_referential_action_desc, '_', ' ')) as on_delete "+
+				"from sys.foreign_keys fk "+
+				"join sys.foreign_key_columns fkc on fkc.constraint_object_id = fk.object_id "+
+				"join sys.tables lt on lt.object_id = fk.parent_object_id "+
+				"join sys.schemas ls on lt.schema_id = ls.schema_id "+
+				"join sys.columns lc on fkc.parent_object_id = lc.object_id and fkc.parent_column_id = lc.column_id "+
+				"join sys.tables ft on ft.object_id = fk.referenced_object_id "+
+				"join sys.schemas fs on ft.schema_id = fs.schema_id "+
+				"join sys.columns fc on fkc.referenced_object_id = fc.object_id and fkc.referenced_column_id = fc.column_id "+
+				"where lt.name = ? and ls.name = "+schemaExpr+" order by fk.name, fkc.constraint_column_id",
+			args...,
+		)
+		if err != nil {
+			return nil, err
+		}
+		var keys []ForeignKeyInfo
+		byName := make(map[string]int)
+		for _, r := range raw {
+			if i, ok := byName[r.Name]; ok {
+				keys[i].Columns = append(keys[i].Columns, r.ColName)
+				keys[i].ForeignColumns = append(keys[i].ForeignColumns, r.ForeignCol)
+				continue
+			}
+			byName[r.Name] = len(keys)
+			keys = append(keys, ForeignKeyInfo{
+				Name:           r.Name,
+				Columns:        []string{r.ColName},
+				ForeignSchema:  r.ForeignSchema,
+				ForeignTable:   r.ForeignTable,
+				ForeignColumns: []string{r.ForeignCol},
+				OnUpdate:       r.OnUpdate,
+				OnDelete:       r.OnDelete,
+			})
+		}
+		return keys, nil
 	default:
 		// SQLite numbers a table's foreign keys from the last one declared.
 		rows, err = s.db.Select[fkRow](ctx, `select '' as name, group_concat("from", ',') as columns, 'main' as foreign_schema,
@@ -307,4 +453,27 @@ func (s *SchemaBuilder) ForeignKeys(ctx context.Context, table string) ([]Foreig
 	}
 
 	return keys, nil
+}
+
+func sqlServerFormatType(typeName string, maxLength, precision, scale int) string {
+	switch typeName {
+	case "nchar", "nvarchar":
+		if maxLength == -1 {
+			return typeName + "(max)"
+		}
+		return fmt.Sprintf("%s(%d)", typeName, maxLength/2)
+	case "binary", "varbinary", "char", "varchar":
+		if maxLength == -1 {
+			return typeName + "(max)"
+		}
+		return fmt.Sprintf("%s(%d)", typeName, maxLength)
+	case "decimal", "numeric":
+		return fmt.Sprintf("%s(%d,%d)", typeName, precision, scale)
+	case "datetime2", "datetimeoffset", "time":
+		return fmt.Sprintf("%s(%d)", typeName, scale)
+	case "float":
+		return fmt.Sprintf("float(%d)", precision)
+	default:
+		return typeName
+	}
 }

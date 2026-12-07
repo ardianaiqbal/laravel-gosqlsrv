@@ -727,6 +727,9 @@ func InsertMany[T any](ctx context.Context, models []T) error {
 
 	columns, rows := rowsOf(ctx, s, models)
 	size := max(1, maxBindings/max(1, len(columns)))
+	if db.From(ctx).Dialect() == db.SQLServer {
+		size = min(1000, max(1, 2000/max(1, len(columns))))
+	}
 
 	return db.Transaction(ctx, func(ctx context.Context) error {
 		for chunk := range slices.Chunk(rows, size) {
@@ -828,6 +831,13 @@ func (s *schema) insert(ctx context.Context, v reflect.Value, values db.Values) 
 // and scans it into v.
 func (s *schema) insertDefaults(ctx context.Context, conn *db.DB, v reflect.Value) error {
 	if returns(conn) {
+		if conn.Dialect() == db.SQLServer {
+			inserted := make([]string, len(s.columnNames))
+			for i, col := range s.columnNames {
+				inserted[i] = "inserted." + quote(conn, col)
+			}
+			return conn.SelectOneInto(ctx, v.Addr().Interface(), "insert into "+quote(conn, s.table)+" output "+strings.Join(inserted, ", ")+" default values")
+		}
 		return conn.SelectOneInto(ctx, v.Addr().Interface(), "insert into "+quote(conn, s.table)+" default values returning "+s.quotedColumns(conn))
 	}
 	result, err := conn.Exec(ctx, "insert into "+quote(conn, s.table)+" () values ()")
@@ -885,7 +895,7 @@ func (s *schema) quotedColumns(conn *db.DB) string {
 // MariaDB returns inserted rows but not updated ones, so it reads them back
 // as MySQL does.
 func returns(conn *db.DB) bool {
-	return conn.Dialect() == db.Postgres || conn.Dialect() == db.SQLite
+	return conn.Dialect() == db.Postgres || conn.Dialect() == db.SQLite || conn.Dialect() == db.SQLServer
 }
 
 func quote(conn *db.DB, identifier string) string {

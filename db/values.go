@@ -115,8 +115,11 @@ func (d *DB) bindArg(ctx context.Context, arg any) (any, bool, error) {
 // made equal times unequal and sorted them apart.
 func (d *DB) bindTime(t time.Time) any {
 	t = t.Truncate(d.precision)
-	if d.dialect == SQLite {
+	switch d.dialect {
+	case SQLite:
 		return t.UTC().Format("2006-01-02 15:04:05.999999999")
+	case SQLServer:
+		return t.UTC()
 	}
 
 	return t

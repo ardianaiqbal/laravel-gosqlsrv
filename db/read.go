@@ -37,7 +37,7 @@ func (q *Query) compileSelect(conn *DB) (string, []any, error) {
 		return q.compileUnion(conn)
 	}
 	if q.limitPer != "" && (q.hasLimit || q.offset > 0) {
-		return q.compileLimitPer(conn)
+		return q.compileLimitPer(conn, true)
 	}
 
 	var sb strings.Builder
@@ -46,9 +46,13 @@ func (q *Query) compileSelect(conn *DB) (string, []any, error) {
 	if err != nil {
 		return "", nil, err
 	}
-	args, err = writeOrders(&sb, args, conn, q.orders, q.groups)
-	if err != nil {
-		return "", nil, err
+	if d == SQLServer && q.offset > 0 && len(q.orders) == 0 {
+		sb.WriteString(" order by (select 0)")
+	} else {
+		args, err = writeOrders(&sb, args, conn, q.orders, q.groups)
+		if err != nil {
+			return "", nil, err
+		}
 	}
 	q.writeLimit(&sb, d)
 	q.writeLock(&sb, d)
@@ -59,23 +63,30 @@ func (q *Query) compileSelect(conn *DB) (string, []any, error) {
 // compileUnion writes the query and the queries it adds with Union, each
 // in parentheses, then the query's order and limit, which apply to every
 // row. SQLite refuses a union of parenthesized queries, so it selects from
-// each as a subquery.
+// each as a subquery, and SQL Server wraps each member in a derived table.
 func (q *Query) compileUnion(conn *DB) (string, []any, error) {
 	d := conn.dialect
 	if q.lock != "" || q.limitPer != "" {
 		return "", nil, errors.New("db: a query with a union can't lock its rows or use LimitPer")
 	}
-	open := "("
-	if d == SQLite {
-		open = "select * from ("
+
+	wrapMember := func(body string, index int) string {
+		switch d {
+		case SQLite:
+			return "select * from (" + body + ")"
+		case SQLServer:
+			return "select * from (" + body + ") as " + d.quotePart("laravel_union_"+strconv.Itoa(index))
+		default:
+			return "(" + body + ")"
+		}
 	}
 
 	first, args, err := q.compileBody(conn)
 	if err != nil {
 		return "", nil, err
 	}
-	sql := open + first + ")"
-	for _, u := range q.unions {
+	sql := wrapMember(first, 0)
+	for i, u := range q.unions {
 		// Each query of the union reads the page's keys, so every row holds them.
 		query := u.query
 		if q.keys != nil {
@@ -91,12 +102,30 @@ func (q *Query) compileUnion(conn *DB) (string, []any, error) {
 		} else {
 			sql += " union "
 		}
-		sql += open + member + ")"
+		sql += wrapMember(member, i+1)
 		args = append(args, memberArgs...)
 	}
 	order, args, err := orderSQL(conn, unionOrders(q.orders), nil, args)
+	if err != nil {
+		return "", nil, err
+	}
+	if d == SQLServer && (q.hasLimit || q.offset > 0) {
+		if order == "" {
+			order = " order by (select 0)"
+		}
+		var limitBuf strings.Builder
+		limitBuf.WriteString(" offset ")
+		limitBuf.WriteString(strconv.Itoa(q.offset))
+		limitBuf.WriteString(" rows")
+		if q.hasLimit {
+			limitBuf.WriteString(" fetch next ")
+			limitBuf.WriteString(strconv.Itoa(q.limit))
+			limitBuf.WriteString(" rows only")
+		}
+		return "select * from (" + sql + ") as [laravel_union]" + order + limitBuf.String(), args, nil
+	}
 
-	return sql + order + q.limitSQL(d), args, err
+	return sql + order + q.limitSQL(d), args, nil
 }
 
 // unionOrders returns orders with each column named without its table,
@@ -220,6 +249,12 @@ func (q *Query) writeBody(sb *strings.Builder, args []any, conn *DB) ([]any, err
 	if q.distinct {
 		sb.WriteString("distinct ")
 	}
+	if d == SQLServer && q.hasLimit && q.offset == 0 && len(q.unions) == 0 {
+		var numBuf [20]byte
+		sb.WriteString("top (")
+		sb.Write(strconv.AppendInt(numBuf[:0], int64(q.limit), 10))
+		sb.WriteString(") ")
+	}
 	if len(q.columns) == 0 {
 		sb.WriteByte('*')
 	} else {
@@ -257,6 +292,9 @@ func (q *Query) writeBody(sb *strings.Builder, args []any, conn *DB) ([]any, err
 	sb.WriteString(" from ")
 	if q.from == nil {
 		d.writeQuoted(sb, q.table)
+		if d == SQLServer && q.lock != "" {
+			sb.WriteString(sqlServerLockHint(q.lock, q.wait))
+		}
 	} else {
 		from, err := q.from(conn)
 		if err != nil {
@@ -311,7 +349,7 @@ func (q *Query) writeBody(sb *strings.Builder, args []any, conn *DB) ([]any, err
 
 // compileLimitPer numbers each group's rows in the query's order, and keeps
 // the rows whose numbers fall in the limit and offset.
-func (q *Query) compileLimitPer(conn *DB) (string, []any, error) {
+func (q *Query) compileLimitPer(conn *DB, ordered bool) (string, []any, error) {
 	d := conn.dialect
 	partition, err := d.column(q.limitPer)
 	if err != nil {
@@ -329,6 +367,8 @@ func (q *Query) compileLimitPer(conn *DB) (string, []any, error) {
 	order, orderArgs := joined(orders)
 	if order != "" {
 		over += " order by " + order
+	} else if d == SQLServer {
+		over += " order by (select 0)"
 	}
 
 	outer := outerNames(columns)
@@ -356,7 +396,12 @@ func (q *Query) compileLimitPer(conn *DB) (string, []any, error) {
 		rows = append(rows, fmt.Sprintf("laravel_row <= %d", q.offset+q.limit))
 	}
 
-	return "select " + strings.Join(outer, ", ") + " from (" + sql + ") as laravel_table where " + strings.Join(rows, " and ") + " order by laravel_row", args, err
+	sql = "select " + strings.Join(outer, ", ") + " from (" + sql + ") as laravel_table where " + strings.Join(rows, " and ")
+	if ordered {
+		sql += " order by laravel_row"
+	}
+
+	return sql, args, err
 }
 
 // outerNames returns the names of columns in the rows of a subquery that
@@ -497,6 +542,19 @@ func writeConditions(sb *strings.Builder, args []any, conn *DB, conditions []con
 
 func (q *Query) writeLimit(sb *strings.Builder, d Dialect) {
 	var numBuf [20]byte
+	if d == SQLServer {
+		if q.offset > 0 {
+			sb.WriteString(" offset ")
+			sb.Write(strconv.AppendInt(numBuf[:0], int64(q.offset), 10))
+			sb.WriteString(" rows")
+			if q.hasLimit {
+				sb.WriteString(" fetch next ")
+				sb.Write(strconv.AppendInt(numBuf[:0], int64(q.limit), 10))
+				sb.WriteString(" rows only")
+			}
+		}
+		return
+	}
 	switch {
 	case q.hasLimit && q.offset > 0:
 		sb.WriteString(" limit ")
@@ -529,7 +587,7 @@ func (q *Query) limitSQL(d Dialect) string {
 }
 
 func (q *Query) writeLock(sb *strings.Builder, d Dialect) {
-	if q.lock == "" || d == SQLite {
+	if q.lock == "" || d == SQLite || d == SQLServer {
 		return
 	}
 	switch {
@@ -543,6 +601,23 @@ func (q *Query) writeLock(sb *strings.Builder, d Dialect) {
 	if q.wait != "" {
 		sb.WriteByte(' ')
 		sb.WriteString(q.wait)
+	}
+}
+
+func sqlServerLockHint(lock, wait string) string {
+	switch {
+	case lock == "update" && wait == "skip locked":
+		return " with (rowlock, updlock, readpast)"
+	case lock == "update" && wait == "nowait":
+		return " with (rowlock, updlock, holdlock, nowait)"
+	case lock == "update":
+		return " with (rowlock, updlock, holdlock)"
+	case wait == "skip locked":
+		return " with (rowlock, readpast)"
+	case wait == "nowait":
+		return " with (rowlock, holdlock, nowait)"
+	default:
+		return " with (rowlock, holdlock)"
 	}
 }
 
@@ -767,7 +842,11 @@ func (q *Query) Exists(ctx context.Context) (bool, error) {
 	var err error
 	if len(q.unions) > 0 {
 		sql, args, err = q.compileSelect(conn)
-		sql = "select 1 from (" + sql + ") as laravel_union limit 1"
+		if conn.dialect == SQLServer {
+			sql = "select top (1) 1 from (" + sql + ") as [laravel_union]"
+		} else {
+			sql = "select 1 from (" + sql + ") as laravel_union limit 1"
+		}
 	} else {
 		c := q.clone()
 		c.columns, c.orders, c.keys = []selected{unnamed(fixed("1"))}, nil, nil
@@ -855,7 +934,9 @@ func (q *Query) aggregate(ctx context.Context, format, column string, dst any) e
 	var outer string
 	switch {
 	case len(q.groups) > 0 || len(q.havings) > 0 || q.distinct || q.hasLimit || q.offset > 0 || len(q.unions) > 0:
-		c.orders = q.orders
+		if conn.dialect != SQLServer || q.hasLimit || q.offset > 0 {
+			c.orders = q.orders
+		}
 		var err error
 		if outer, err = c.derivedAggregate(ctx, conn, format, column); err != nil {
 			return err
@@ -863,7 +944,7 @@ func (q *Query) aggregate(ctx context.Context, format, column string, dst any) e
 	case q.lock != "" && conn.dialect != SQLite:
 		outer = format
 		if column == "" {
-			c.columns = []selected{unnamed(fixed("1"))}
+			c.columns = []selected{unnamed(fixed("1 as " + conn.dialect.Quote("laravel_one")))}
 			break
 		}
 		columnSQL, err := conn.dialect.column(column)
@@ -884,7 +965,16 @@ func (q *Query) aggregate(ctx context.Context, format, column string, dst any) e
 		}
 		c.columns = []selected{unnamed(fixed(fn))}
 	}
-	sql, args, err := c.compileSelect(conn)
+	var (
+		sql  string
+		args []any
+		err  error
+	)
+	if outer != "" && conn.dialect == SQLServer && c.limitPer != "" && (c.hasLimit || c.offset > 0) {
+		sql, args, err = c.compileLimitPer(conn, false)
+	} else {
+		sql, args, err = c.compileSelect(conn)
+	}
 	if err != nil {
 		return err
 	}
@@ -911,7 +1001,7 @@ func (q *Query) derivedAggregate(ctx context.Context, conn *DB, format, column s
 	if column == "" && len(q.columns) == 0 && len(q.havings) == 0 && !q.distinct && len(q.unions) == 0 {
 		// A row or group counts once whatever it reads, and reading
 		// every column fails on a grouped query.
-		q.columns = []selected{unnamed(fixed("1"))}
+		q.columns = []selected{unnamed(fixed("1 as " + d.Quote("laravel_one")))}
 		return format, nil
 	}
 
@@ -951,7 +1041,7 @@ func (q *Query) derivedAggregate(ctx context.Context, conn *DB, format, column s
 			// Distinct rows stay rows of every column. MySQL refuses * beside
 			// another column, so it reads the table's columns by name.
 			q.columns = []selected{named("*")}
-			if d == MySQL || d == MariaDB {
+			if d == MySQL || d == MariaDB || d == SQLServer {
 				q.columns = []selected{named(q.alias() + ".*")}
 			}
 		}
