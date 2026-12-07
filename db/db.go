@@ -27,8 +27,8 @@
 // CURRENT_TIMESTAMP match the timestamps your application writes.
 //
 // Database drivers live in their own subpackages (db/postgres, db/mysql,
-// db/sqlite, and external drivers such as sqlserver) so your binary only
-// compiles the drivers you register.
+// db/sqlite, db/sqlserver) so your binary only compiles the drivers you
+// register.
 package db
 
 import (
@@ -89,7 +89,8 @@ func (d Dialect) String() string {
 }
 
 // Driver opens connections to a database engine and classifies its errors. The
-// framework provides postgres.Driver, mysql.Driver, and sqlite.Driver.
+// framework provides postgres.Driver, mysql.Driver, sqlite.Driver, and
+// sqlserver.Driver.
 type Driver interface {
 	// Schemes returns the URL schemes this driver handles, such as "postgres".
 	Schemes() []string
@@ -234,22 +235,47 @@ func (c initConnector) Connect(ctx context.Context) (driver.Conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	execer, ok := conn.(driver.ExecerContext)
-	if !ok {
+	if err := execInitStatements(ctx, conn, c.init); err != nil {
 		_ = conn.Close()
-		return nil, errors.New("db: driver connection does not support ExecContext for Init statements")
-	}
-	for _, stmt := range c.init {
-		if strings.TrimSpace(stmt) == "" {
-			continue
-		}
-		if _, err := execer.ExecContext(ctx, stmt, nil); err != nil {
-			_ = conn.Close()
-			return nil, fmt.Errorf("db: connection init %q: %w", stmt, err)
-		}
+		return nil, err
 	}
 
 	return conn, nil
+}
+
+func execInitStatements(ctx context.Context, conn driver.Conn, stmts []string) error {
+	execer, hasExecer := conn.(driver.ExecerContext)
+	preparer, hasPreparer := conn.(driver.ConnPrepareContext)
+	if !hasExecer && !hasPreparer {
+		return errors.New("db: driver connection does not support ExecContext for Init statements")
+	}
+	for _, stmt := range stmts {
+		if strings.TrimSpace(stmt) == "" {
+			continue
+		}
+		if hasExecer {
+			if _, err := execer.ExecContext(ctx, stmt, nil); err != nil {
+				return fmt.Errorf("db: connection init %q: %w", stmt, err)
+			}
+			continue
+		}
+		prepared, err := preparer.PrepareContext(ctx, stmt)
+		if err != nil {
+			return fmt.Errorf("db: connection init %q: %w", stmt, err)
+		}
+		stmtExecer, ok := prepared.(driver.StmtExecContext)
+		if !ok {
+			_ = prepared.Close()
+			return errors.New("db: driver connection does not support ExecContext for Init statements")
+		}
+		_, execErr := stmtExecer.ExecContext(ctx, nil)
+		closeErr := prepared.Close()
+		if err := cmp.Or(execErr, closeErr); err != nil {
+			return fmt.Errorf("db: connection init %q: %w", stmt, err)
+		}
+	}
+
+	return nil
 }
 
 // Apply configures pool limits on pool from cfg. Drivers call Apply inside

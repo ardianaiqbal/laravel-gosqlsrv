@@ -450,6 +450,9 @@ func CreateDatabase(ctx context.Context, cfg Config, drivers ...Driver) error {
 		// Another process created it first.
 		return nil
 	}
+	if err == nil && conn.dialect == SQLServer {
+		_, _ = conn.ExecContext(ctx, "alter database "+conn.dialect.quotePart(name)+" set read_committed_snapshot on")
+	}
 
 	return err
 }

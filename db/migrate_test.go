@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -228,9 +229,28 @@ func TestFreshDropsEveryTableThenMigrates(t *testing.T) {
 			table.ID()
 			table.ForeignID("parent_id").Constrained()
 		})
-		parent, err := db.Table("parents").On(conn).InsertGetID(ctx, db.Values{"id": 1})
-		if err != nil {
-			t.Fatal(err)
+		var parent int64
+		if conn.Dialect() == db.SQLServer {
+			if err := db.Transaction(ctx, func(ctx context.Context) error {
+				if _, err := db.From(ctx).Exec(ctx, "set identity_insert [parents] on"); err != nil {
+					return err
+				}
+				var err error
+				parent, err = db.Table("parents").InsertGetID(ctx, db.Values{"id": 1})
+				if err != nil {
+					return err
+				}
+				_, err = db.From(ctx).Exec(ctx, "set identity_insert [parents] off")
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
+		} else {
+			var err error
+			parent, err = db.Table("parents").On(conn).InsertGetID(ctx, db.Values{"id": 1})
+			if err != nil {
+				t.Fatal(err)
+			}
 		}
 		if err := db.Table("children").On(conn).Insert(ctx, db.Values{"parent_id": parent}); err != nil {
 			t.Fatal(err)
@@ -348,13 +368,30 @@ func TestCreateDatabaseCreatesAMissingDatabase(t *testing.T) {
 			if u.url == "" {
 				t.Skip("no database URL is set")
 			}
-			url := createDatabase(t, u.url)
-			slash := strings.LastIndex(url, "/")
-			missing := url[:slash+1] + "missing_" + url[slash+1:]
+			createdURL := createDatabase(t, u.url)
+			parsed, err := url.Parse(createdURL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			baseName := strings.TrimPrefix(parsed.Path, "/")
+			if qDB := parsed.Query().Get("database"); qDB != "" {
+				baseName = qDB
+			}
+			name := "missing_" + baseName
+			if q := parsed.Query(); q.Has("database") {
+				q.Set("database", name)
+				parsed.RawQuery = q.Encode()
+			} else {
+				parsed.Path = "/" + name
+			}
+			missing := parsed.String()
 			t.Cleanup(func() {
 				server := open(t, u.url)
-				name := missing[strings.LastIndex(missing, "/")+1:]
-				_, _ = server.Exec(context.Background(), "drop database if exists "+server.Dialect().Quote(name))
+				drop := "drop database if exists " + server.Dialect().Quote(name)
+				if server.Dialect() == db.SQLServer {
+					drop = "if db_id(N'" + name + "') is not null begin alter database " + server.Dialect().Quote(name) + " set single_user with rollback immediate; drop database " + server.Dialect().Quote(name) + "; end"
+				}
+				_, _ = server.Exec(context.Background(), drop)
 			})
 
 			conn := open(t, missing)

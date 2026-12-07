@@ -297,6 +297,9 @@ func (d *DB) Commit(ctx context.Context) error {
 	if d.tx.depth > 1 {
 		if d.dialect == SQLServer {
 			release()
+			if err = ctx.Err(); err != nil {
+				return errors.Join(err, d.Rollback(ctx))
+			}
 		} else {
 			_, err = d.execHeld(ctx, release, "release savepoint "+d.savepoint())
 			if err != nil {
@@ -355,7 +358,7 @@ func (d *DB) Rollback(ctx context.Context) error {
 	d.end()
 	// A transaction whose context ended has already rolled back.
 	start := time.Now()
-	if err := d.tx.Rollback(); !errors.Is(err, sql.ErrTxDone) {
+	if err := d.tx.Rollback(); !errors.Is(err, sql.ErrTxDone) && !(d.dialect == SQLServer && d.driver.Code(err) == "3903") {
 		return d.finish(ctx, "rollback", start, err)
 	}
 

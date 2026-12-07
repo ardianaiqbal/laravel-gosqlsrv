@@ -402,8 +402,16 @@ func (q *Query) upsertSQLServer(ctx context.Context, conn *DB, rows []Values, un
 	colList := conn.quoteAll(columns)
 
 	var onParts []string
+	allUnique := true
 	for _, u := range unique {
+		if !slices.Contains(columns, u) {
+			allUnique = false
+			break
+		}
 		onParts = append(onParts, table+"."+conn.quote(u)+" = "+sourceAlias+"."+conn.quote(u))
+	}
+	if !allUnique {
+		onParts = []string{"1 = 0"}
 	}
 	var insertVals []string
 	for _, col := range columns {

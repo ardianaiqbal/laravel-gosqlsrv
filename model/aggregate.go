@@ -470,7 +470,12 @@ func (s *schema) loadAggregate(ctx context.Context, models []reflect.Value, a ag
 			} else {
 				expr := "count(*)"
 				if !counts {
-					expr = a.fn + "(" + db.From(ctx).Dialect().Quote(related.column(a.column)) + ")"
+					quoted := db.From(ctx).Dialect().Quote(related.column(a.column))
+					if a.fn == "avg" && db.From(ctx).Dialect() == db.SQLServer {
+						expr = "avg(cast(" + quoted + " as float))"
+					} else {
+						expr = a.fn + "(" + quoted + ")"
+					}
 				}
 				q = r.rows(s, related, keys).WhereIn(k.remote, keys)
 				if a.query != nil {

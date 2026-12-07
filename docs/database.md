@@ -48,7 +48,7 @@ Laravel reads your database settings from your `.env` file. Set the database's c
 DATABASE_URL=postgres://postgres@127.0.0.1/laravel
 ```
 
-Laravel selects the driver from the URL scheme: `postgres://`, `mysql://`, `mariadb://`, or `sqlite:`. Although MySQL and MariaDB share a driver, their SQL differs in places, so use `mariadb://` for a MariaDB server so the query builder writes SQL that MariaDB accepts.
+Laravel selects the driver from the URL scheme: `postgres://`, `mysql://`, `mariadb://`, `sqlite:`, or `sqlserver://` (`mssql://`). Although MySQL and MariaDB share a driver, their SQL differs in places, so use `mariadb://` for a MariaDB server so the query builder writes SQL that MariaDB accepts.
 
 <a name="drivers"></a>
 ### Drivers
@@ -78,6 +78,7 @@ func Options() laravel.Options {
 | `db/postgres` | `postgres.Driver` | PostgreSQL |
 | `db/mysql` | `mysql.Driver` | MySQL and MariaDB |
 | `db/sqlite` | `sqlite.Driver` | SQLite |
+| `db/sqlserver` | `sqlserver.Driver` | Microsoft SQL Server (2016+) |
 
 If `DATABASE_URL` uses a scheme that no driver in the list handles, your application stops when it starts, and the error names the driver to add.
 

@@ -59,6 +59,7 @@ func databaseURLs(t *testing.T) []struct{ name, url string } {
 		{"postgres", os.Getenv("LARAVEL_TEST_POSTGRES_URL")},
 		{"mysql", os.Getenv("LARAVEL_TEST_MYSQL_URL")},
 		{"mariadb", os.Getenv("LARAVEL_TEST_MARIADB_URL")},
+		{"sqlserver", os.Getenv("LARAVEL_TEST_SQLSERVER_URL")},
 	}
 }
 
@@ -83,8 +84,17 @@ func createDatabase(t *testing.T, serverURL string) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	name := fmt.Sprintf("%s_%d", strings.TrimPrefix(u.Path, "/"), time.Now().UnixNano())
-	u.Path = "/" + name
+	baseName := strings.TrimPrefix(u.Path, "/")
+	if qDB := u.Query().Get("database"); qDB != "" {
+		baseName = qDB
+	}
+	name := fmt.Sprintf("%s_%d", baseName, time.Now().UnixNano())
+	if q := u.Query(); q.Has("database") {
+		q.Set("database", name)
+		u.RawQuery = q.Encode()
+	} else {
+		u.Path = "/" + name
+	}
 
 	if err := db.CreateDatabase(t.Context(), db.Config{URL: u.String()}, drivers...); err != nil {
 		t.Fatal(err)
@@ -92,8 +102,11 @@ func createDatabase(t *testing.T, serverURL string) string {
 	t.Cleanup(func() {
 		server := open(t, serverURL)
 		drop := "drop database if exists " + server.Dialect().Quote(name)
-		if server.Dialect() == db.Postgres {
+		switch server.Dialect() {
+		case db.Postgres:
 			drop += " with (force)"
+		case db.SQLServer:
+			drop = fmt.Sprintf("if db_id(N'%s') is not null begin alter database %s set single_user with rollback immediate; drop database %s; end", name, server.Dialect().Quote(name), server.Dialect().Quote(name))
 		}
 		if _, err := server.Exec(context.Background(), drop); err != nil {
 			t.Error(err)
@@ -204,6 +217,10 @@ func TestCreatedTablesKeepEveryColumnTypesValues(t *testing.T) {
 
 func TestDefaultsFillColumnsThatAnInsertLeavesOut(t *testing.T) {
 	eachDatabase(t, func(t *testing.T, conn *db.DB) {
+		today := db.Raw("(current_date)")
+		if conn.Dialect() == db.SQLServer {
+			today = db.Raw("(cast(sysutcdatetime() as date))")
+		}
 		create(t, conn, "schematest_defaults", func(table *db.Blueprint) {
 			table.ID()
 			table.String("name")
@@ -213,7 +230,7 @@ func TestDefaultsFillColumnsThatAnInsertLeavesOut(t *testing.T) {
 			table.Boolean("charter").Default(true)
 			table.JSON("movies").Default("[]")
 			table.Timestamp("booked_at").UseCurrent()
-			table.Date("flown_on").Default(db.Raw("(current_date)"))
+			table.Date("flown_on").Default(today)
 		})
 
 		id, err := db.Table("schematest_defaults").On(conn).InsertGetID(t.Context(), db.Values{"name": "LAX"})
@@ -597,7 +614,21 @@ func TestWithoutForeignKeyConstraintsDeletesParentsBeforeChildren(t *testing.T) 
 			table.ID()
 			table.ForeignID("owner_id").References("dbtest_owners").Deferrable()
 		})
-		owner := insert(t, conn, "dbtest_owners", db.Values{"id": 1})
+		var owner int64
+		if conn.Dialect() == db.SQLServer {
+			if err := db.Transaction(ctx, func(ctx context.Context) error {
+				if _, err := db.From(ctx).Exec(ctx, "set identity_insert [dbtest_owners] on"); err != nil {
+					return err
+				}
+				owner = insert(t, db.From(ctx), "dbtest_owners", db.Values{"id": 1})
+				_, err := db.From(ctx).Exec(ctx, "set identity_insert [dbtest_owners] off")
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
+		} else {
+			owner = insert(t, conn, "dbtest_owners", db.Values{"id": 1})
+		}
 		insert(t, conn, "dbtest_pets", db.Values{"owner_id": owner})
 
 		err := conn.Schema().WithoutForeignKeyConstraints(ctx, func(ctx context.Context) error {
@@ -920,7 +951,7 @@ func TestColumnIndexModifiersPlacementAndLargeTableOptions(t *testing.T) {
 			t.Errorf("after an instant drop, subtitle exists = %t (%v)", has, err)
 		}
 
-		if conn.Dialect() == db.SQLite {
+		if conn.Dialect() == db.SQLite || conn.Dialect() == db.SQLServer {
 			return
 		}
 		err = schema.Alter(ctx, "dbtest_articles", func(table *db.Blueprint) {

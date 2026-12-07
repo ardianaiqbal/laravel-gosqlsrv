@@ -98,7 +98,7 @@ laravel migrate
 
 If the database doesn't exist yet, `migrate` offers to create it.
 
-You may use SQLite, MySQL, or MariaDB instead. In `bootstrap/app.go`, replace `postgres.Driver` in the `Drivers` list with `sqlite.Driver` or `mysql.Driver`, and import that driver's package, `go.laravel.com/db/sqlite` or `go.laravel.com/db/mysql`, in place of `db/postgres`. Your new application's `go.sum` only lists the PostgreSQL driver's dependencies, so run `go mod tidy` to add the new driver's:
+You may use SQLite, MySQL, MariaDB, or SQL Server instead. In `bootstrap/app.go`, replace `postgres.Driver` in the `Drivers` list with `sqlite.Driver`, `mysql.Driver`, or `sqlserver.Driver`, and import that driver's package (`go.laravel.com/db/sqlite`, `go.laravel.com/db/mysql`, or `go.laravel.com/db/sqlserver`) in place of `db/postgres`. Your new application's `go.sum` only lists the PostgreSQL driver's dependencies, so run `go mod tidy` to add the new driver's:
 
 ```shell
 go mod tidy

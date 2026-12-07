@@ -437,7 +437,11 @@ func (b *Builder[T]) database(ctx context.Context, ix *index) *model.Builder[T] 
 	if columns := ix.fullText(); !blank && len(b.orders) == 0 && len(columns) > 0 && dialect != db.SQLite && dialect != db.SQLServer {
 		q = q.OrderByRelevance(db.FullText{Columns: columns, Terms: b.terms})
 	}
+	hasKeyOrder := false
 	for _, o := range b.orders {
+		if o.Column == ix.Key.Column {
+			hasKeyOrder = true
+		}
 		if o.Desc {
 			q = q.OrderByDesc(o.Column)
 		} else {
@@ -445,7 +449,9 @@ func (b *Builder[T]) database(ctx context.Context, ix *index) *model.Builder[T] 
 		}
 	}
 	// Matches that tie stay on the same page from one request to the next.
-	q = q.OrderByDesc(ix.Key.Column)
+	if !hasKeyOrder {
+		q = q.OrderByDesc(ix.Key.Column)
+	}
 
 	return q.With(b.with...)
 }

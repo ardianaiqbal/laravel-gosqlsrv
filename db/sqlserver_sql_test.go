@@ -124,7 +124,7 @@ func TestSQLServerSelectCompilation(t *testing.T) {
 		{
 			name:     "lock for update",
 			query:    Table("posts").WhereEq("id", 1).LockForUpdate(),
-			wantSQL:  "select * from [posts] with (rowlock, updlock, holdlock) where [id] = @p1",
+			wantSQL:  "select * from [posts] with (rowlock, xlock) where [id] = @p1",
 			wantArgs: []any{1},
 		},
 		{
@@ -178,7 +178,7 @@ func TestSQLServerSelectCompilation(t *testing.T) {
 		{
 			name:     "union with limit",
 			query:    Table("users").Select("id").Union(Table("admins").Select("id")).Limit(5),
-			wantSQL:  "select * from (select * from (select [id] from [users]) as [laravel_union_0] union select * from (select [id] from [admins]) as [laravel_union_1]) as [laravel_union] order by (select 0) offset 0 rows fetch next 5 rows only",
+			wantSQL:  "select * from (select [id] from [users] union select [id] from [admins]) as [laravel_union] order by (select 0) offset 0 rows fetch next 5 rows only",
 			wantArgs: nil,
 		},
 		{

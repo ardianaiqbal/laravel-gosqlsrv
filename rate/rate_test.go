@@ -18,6 +18,7 @@ import (
 	"go.laravel.com/db/mysql"
 	"go.laravel.com/db/postgres"
 	"go.laravel.com/db/sqlite"
+	"go.laravel.com/db/sqlserver"
 	"go.laravel.com/internal/scope"
 	"go.laravel.com/rate"
 	"go.laravel.com/validation"
@@ -219,12 +220,13 @@ func TestTooManyAttemptsSaysWhenToRetry(t *testing.T) {
 // servers that share a database would.
 func TestAttemptsThatRaceAllowExactlyTheLimit(t *testing.T) {
 	stores := map[string]func(t *testing.T) cache.Store{
-		"memory":   func(*testing.T) cache.Store { return cache.NewMemoryStore() },
-		"sqlite":   func(t *testing.T) cache.Store { return databaseStore(t, "sqlite::memory:") },
-		"postgres": func(t *testing.T) cache.Store { return databaseStore(t, os.Getenv("LARAVEL_TEST_POSTGRES_URL")) },
-		"mysql":    func(t *testing.T) cache.Store { return databaseStore(t, os.Getenv("LARAVEL_TEST_MYSQL_URL")) },
+		"memory":    func(*testing.T) cache.Store { return cache.NewMemoryStore() },
+		"sqlite":    func(t *testing.T) cache.Store { return databaseStore(t, "sqlite::memory:") },
+		"postgres":  func(t *testing.T) cache.Store { return databaseStore(t, os.Getenv("LARAVEL_TEST_POSTGRES_URL")) },
+		"mysql":     func(t *testing.T) cache.Store { return databaseStore(t, os.Getenv("LARAVEL_TEST_MYSQL_URL")) },
+		"sqlserver": func(t *testing.T) cache.Store { return databaseStore(t, os.Getenv("LARAVEL_TEST_SQLSERVER_URL")) },
 	}
-	for _, name := range []string{"memory", "sqlite", "postgres", "mysql"} {
+	for _, name := range []string{"memory", "sqlite", "postgres", "mysql", "sqlserver"} {
 		t.Run(name, func(t *testing.T) {
 			ctx := withCache(t, stores[name](t))
 
@@ -257,23 +259,25 @@ func databaseStore(t *testing.T, url string) cache.Store {
 		t.Skip("no database URL is set")
 	}
 
-	conn, err := db.Open(db.Config{URL: url}, postgres.Driver, mysql.Driver, sqlite.Driver)
+	conn, err := db.Open(db.Config{URL: url}, postgres.Driver, mysql.Driver, sqlite.Driver, sqlserver.Driver)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = conn.Close() })
 
-	key, datetime := conn.Dialect().Quote("key"), "datetime"
+	key, value, datetime := conn.Dialect().Quote("key"), "text", "datetime"
 	switch conn.Dialect() {
 	case db.Postgres:
 		datetime = "timestamp(6)"
 	case db.MySQL, db.MariaDB:
 		datetime = "datetime(6)"
+	case db.SQLServer:
+		value, datetime = "nvarchar(max)", "datetime2(6)"
 	}
 	for _, statement := range []string{
 		"drop table if exists ratetest_cache",
 		"drop table if exists ratetest_locks",
-		"create table ratetest_cache (" + key + " varchar(255) primary key, value text not null, expiration " + datetime + " not null)",
+		"create table ratetest_cache (" + key + " varchar(255) primary key, value " + value + " not null, expiration " + datetime + " not null)",
 		"create table ratetest_locks (" + key + " varchar(255) primary key, owner varchar(255) not null, expiration " + datetime + " not null)",
 	} {
 		if _, err := conn.Exec(t.Context(), statement); err != nil {

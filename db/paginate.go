@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"reflect"
 	"slices"
+	"strings"
 	"time"
 
 	"go.laravel.com/pagination"
@@ -248,6 +249,15 @@ func cursorRows[T any](ctx context.Context, q *Query, orders []order, cursor pag
 	var err error
 	conn := q.conn(ctx)
 	if cursor.IsZero() || conn.tx == nil || conn.dialect != Postgres || conn.guarded() {
+		if !cursor.IsZero() && conn.tx != nil && conn.dialect == SQLServer {
+			ok, checkErr := sqlServerCursorFits(ctx, conn, q, orders, cursor)
+			if checkErr != nil {
+				return nil, nil, checkErr
+			}
+			if !ok {
+				return nil, nil, &QueryError{Failure: InvalidValue, Err: errors.New("db: cursor value does not match SQL Server column type")}
+			}
+		}
 		rows, err = get(ctx, page)
 	} else {
 		err = conn.transaction(ctx, func(savepoint *DB) error {
@@ -262,6 +272,97 @@ func cursorRows[T any](ctx context.Context, q *Query, orders []order, cursor pag
 	values, err := rowKeys("CursorPaginate", keys, rows)
 
 	return rows, values, err
+}
+
+func sqlServerCursorFits(ctx context.Context, conn *DB, q *Query, orders []order, cursor pagination.Cursor) (bool, error) {
+	meta := q.clone()
+	meta.wheres, meta.groups, meta.havings, meta.orders, meta.keys, meta.unions = nil, nil, nil, nil, nil, nil
+	meta.lock, meta.wait, meta.offset, meta.limitPer = "", "", 0, ""
+	meta.hasLimit, meta.limit = true, 0
+	meta.columns = make([]selected, len(orders))
+	for i, o := range orders {
+		meta.columns[i] = named(o.column)
+	}
+
+	r, _, err := meta.query(ctx, statementHold)
+	if err != nil {
+		return true, nil
+	}
+	types, typesErr := r.ColumnTypes()
+	_ = r.Close()
+	if typesErr != nil || len(types) != len(orders) {
+		return true, nil
+	}
+
+	var checks []string
+	var args []any
+	for i, o := range orders {
+		val, ok := cursor.Values[o.column]
+		if !ok || isNilValue(val) {
+			continue
+		}
+		castType := sqlServerCastType(types[i].DatabaseTypeName())
+		if castType == "" {
+			continue
+		}
+		checks = append(checks, "try_cast(? as "+castType+") is not null")
+		args = append(args, val)
+	}
+	if len(checks) == 0 {
+		return true, nil
+	}
+
+	checkRows, err := conn.rows(ctx, statementHold, conn.rebind("select case when "+strings.Join(checks, " and ")+" then 1 else 0 end"), args...)
+	if err != nil {
+		return false, err
+	}
+	var valid int
+	if err := scanOne(checkRows, &valid, source{table: q.table}); err != nil {
+		return false, err
+	}
+
+	return valid == 1, nil
+}
+
+func sqlServerCastType(dbType string) string {
+	switch strings.ToUpper(dbType) {
+	case "DATE":
+		return "date"
+	case "DATETIME":
+		return "datetime"
+	case "DATETIME2":
+		return "datetime2"
+	case "DATETIMEOFFSET":
+		return "datetimeoffset"
+	case "SMALLDATETIME":
+		return "smalldatetime"
+	case "TIME":
+		return "time"
+	case "UNIQUEIDENTIFIER":
+		return "uniqueidentifier"
+	case "INT":
+		return "int"
+	case "BIGINT":
+		return "bigint"
+	case "SMALLINT":
+		return "smallint"
+	case "TINYINT":
+		return "tinyint"
+	case "BIT":
+		return "bit"
+	case "DECIMAL", "NUMERIC":
+		return "decimal(38, 10)"
+	case "FLOAT":
+		return "float"
+	case "REAL":
+		return "real"
+	case "MONEY":
+		return "money"
+	case "SMALLMONEY":
+		return "smallmoney"
+	default:
+		return ""
+	}
 }
 
 // cursorPage returns q limited to one row more than a page, past cursor in

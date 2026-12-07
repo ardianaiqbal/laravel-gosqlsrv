@@ -102,7 +102,7 @@ func (d *DatabaseDriver) Reserve(ctx context.Context, queues []string) (Reserved
 			err error
 		)
 		switch conn.Dialect() {
-		case db.Postgres, db.SQLite, db.SQLServer:
+		case db.Postgres, db.SQLite:
 			job, err = d.reserveReturning(ctx, conn, queue, now)
 		default:
 			job, err = d.reserveLocked(ctx, conn, queue, now)

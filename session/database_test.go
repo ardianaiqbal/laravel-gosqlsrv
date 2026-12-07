@@ -11,6 +11,7 @@ import (
 	"go.laravel.com/db/mysql"
 	"go.laravel.com/db/postgres"
 	"go.laravel.com/db/sqlite"
+	"go.laravel.com/db/sqlserver"
 	"go.laravel.com/session"
 )
 
@@ -21,27 +22,30 @@ func eachDatabase(t *testing.T, test func(t *testing.T, conn *db.DB, store *sess
 		{"sqlite", "sqlite::memory:"},
 		{"postgres", os.Getenv("LARAVEL_TEST_POSTGRES_URL")},
 		{"mysql", os.Getenv("LARAVEL_TEST_MYSQL_URL")},
+		{"sqlserver", os.Getenv("LARAVEL_TEST_SQLSERVER_URL")},
 	} {
 		t.Run(u.name, func(t *testing.T) {
 			if u.url == "" {
 				t.Skip("no database URL is set")
 			}
-			conn, err := db.Open(db.Config{URL: u.url}, sqlite.Driver, postgres.Driver, mysql.Driver)
+			conn, err := db.Open(db.Config{URL: u.url}, sqlite.Driver, postgres.Driver, mysql.Driver, sqlserver.Driver)
 			if err != nil {
 				t.Fatal(err)
 			}
 			t.Cleanup(func() { _ = conn.Close() })
 
-			datetime := "datetime"
+			payload, datetime := "text", "datetime"
 			switch conn.Dialect() {
 			case db.Postgres:
 				datetime = "timestamp(6)"
 			case db.MySQL, db.MariaDB:
 				datetime = "datetime(6)"
+			case db.SQLServer:
+				payload, datetime = "nvarchar(max)", "datetime2(6)"
 			}
 			for _, statement := range []string{
 				"drop table if exists sessiontest_sessions",
-				"create table sessiontest_sessions (id varchar(255) primary key, user_id bigint null, ip_address varchar(45) null, user_agent text null, payload text not null, last_activity " + datetime + " not null)",
+				"create table sessiontest_sessions (id varchar(255) primary key, user_id bigint null, ip_address varchar(45) null, user_agent text null, payload " + payload + " not null, last_activity " + datetime + " not null)",
 			} {
 				if _, err := conn.Exec(t.Context(), statement); err != nil {
 					t.Fatal(err)

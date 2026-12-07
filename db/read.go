@@ -60,6 +60,26 @@ func (q *Query) compileSelect(conn *DB) (string, []any, error) {
 	return sb.String(), args, nil
 }
 
+// compileSubquery compiles q for use inside a subquery or derived table,
+// omitting SQL Server ORDER BY clauses that are invalid without TOP or OFFSET.
+func (q *Query) compileSubquery(conn *DB) (string, []any, error) {
+	if q.err != nil {
+		return "", nil, q.err
+	}
+	if conn.dialect == SQLServer && len(q.unions) == 0 {
+		if q.limitPer != "" && (q.hasLimit || q.offset > 0) {
+			return q.compileLimitPer(conn, false)
+		}
+		if !q.hasLimit && q.offset == 0 && len(q.orders) > 0 {
+			c := q.clone()
+			c.orders = nil
+			return c.compileSelect(conn)
+		}
+	}
+
+	return q.compileSelect(conn)
+}
+
 // compileUnion writes the query and the queries it adds with Union, each
 // in parentheses, then the query's order and limit, which apply to every
 // row. SQLite refuses a union of parenthesized queries, so it selects from
@@ -70,12 +90,15 @@ func (q *Query) compileUnion(conn *DB) (string, []any, error) {
 		return "", nil, errors.New("db: a query with a union can't lock its rows or use LimitPer")
 	}
 
-	wrapMember := func(body string, index int) string {
+	wrapMember := func(body string, index int, member *Query) string {
 		switch d {
 		case SQLite:
 			return "select * from (" + body + ")"
 		case SQLServer:
-			return "select * from (" + body + ") as " + d.quotePart("laravel_union_"+strconv.Itoa(index))
+			if member != nil && (member.hasLimit || member.offset > 0 || len(member.orders) > 0 || len(member.unions) > 0) {
+				return "select * from (" + body + ") as " + d.quotePart("laravel_union_"+strconv.Itoa(index))
+			}
+			return body
 		default:
 			return "(" + body + ")"
 		}
@@ -85,7 +108,7 @@ func (q *Query) compileUnion(conn *DB) (string, []any, error) {
 	if err != nil {
 		return "", nil, err
 	}
-	sql := wrapMember(first, 0)
+	sql := wrapMember(first, 0, nil)
 	for i, u := range q.unions {
 		// Each query of the union reads the page's keys, so every row holds them.
 		query := u.query
@@ -102,7 +125,7 @@ func (q *Query) compileUnion(conn *DB) (string, []any, error) {
 		} else {
 			sql += " union "
 		}
-		sql += wrapMember(member, i+1)
+		sql += wrapMember(member, i+1, query)
 		args = append(args, memberArgs...)
 	}
 	order, args, err := orderSQL(conn, unionOrders(q.orders), nil, args)
@@ -154,12 +177,24 @@ func orderSQL(conn *DB, orders []order, groups []string, args []any) (string, []
 
 // compiledOrders writes each order.
 func compiledOrders(conn *DB, orders []order, groups []string) ([]Expr, error) {
-	exprs := make([]Expr, len(orders))
-	for i, o := range orders {
-		var err error
-		if exprs[i], err = orderExpr(conn, o, groups); err != nil {
+	exprs := make([]Expr, 0, len(orders))
+	var seen map[string]bool
+	if conn.dialect == SQLServer {
+		seen = make(map[string]bool, len(orders))
+	}
+	for _, o := range orders {
+		expr, err := orderExpr(conn, o, groups)
+		if err != nil {
 			return nil, err
 		}
+		if seen != nil && len(expr.Args) == 0 {
+			key := sqlServerOrderKey(expr.SQL)
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+		}
+		exprs = append(exprs, expr)
 	}
 
 	return exprs, nil
@@ -181,26 +216,59 @@ func orderExpr(conn *DB, o order, groups []string) (Expr, error) {
 	return Expr{SQL: sql + directionSQL(o.desc)}, err
 }
 
+func sqlServerOrderKey(sql string) string {
+	sql = strings.TrimSuffix(sql, " asc")
+	sql = strings.TrimSuffix(sql, " desc")
+
+	return strings.ToLower(sql)
+}
+
 func writeOrders(sb *strings.Builder, args []any, conn *DB, orders []order, groups []string) ([]any, error) {
 	if len(orders) == 0 {
 		return args, nil
 	}
+	var seen map[string]bool
+	if conn.dialect == SQLServer {
+		seen = make(map[string]bool, len(orders))
+	}
 	sb.WriteString(" order by ")
-	for i, o := range orders {
-		if i > 0 {
-			sb.WriteString(", ")
-		}
+	wrote := 0
+	for _, o := range orders {
 		if o.sql == nil && !strings.Contains(o.column, "->") {
-			conn.dialect.writeQuoted(sb, o.column)
+			var exprBuf strings.Builder
+			conn.dialect.writeQuoted(&exprBuf, o.column)
+			if seen != nil {
+				key := strings.ToLower(exprBuf.String())
+				if seen[key] {
+					continue
+				}
+				seen[key] = true
+			}
+			if wrote > 0 {
+				sb.WriteString(", ")
+			}
+			sb.WriteString(exprBuf.String())
 			sb.WriteString(directionSQL(o.desc))
+			wrote++
 			continue
 		}
 		expr, err := orderExpr(conn, o, groups)
 		if err != nil {
 			return nil, err
 		}
+		if seen != nil && len(expr.Args) == 0 {
+			key := sqlServerOrderKey(expr.SQL)
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+		}
+		if wrote > 0 {
+			sb.WriteString(", ")
+		}
 		sb.WriteString(expr.SQL)
 		args = append(args, expr.Args...)
+		wrote++
 	}
 
 	return args, nil
@@ -609,11 +677,11 @@ func sqlServerLockHint(lock, wait string) string {
 	case lock == "update" && wait == "skip locked":
 		return " with (rowlock, updlock, readpast)"
 	case lock == "update" && wait == "nowait":
-		return " with (rowlock, updlock, holdlock, nowait)"
+		return " with (rowlock, xlock, nowait)"
 	case lock == "update":
-		return " with (rowlock, updlock, holdlock)"
+		return " with (rowlock, xlock)"
 	case wait == "skip locked":
-		return " with (rowlock, readpast)"
+		return " with (rowlock, holdlock, readpast)"
 	case wait == "nowait":
 		return " with (rowlock, holdlock, nowait)"
 	default:
@@ -896,7 +964,12 @@ func (q *Query) Sum[V any](ctx context.Context, column string) (V, error) {
 // result averages to SQL NULL, use a pointer type such as *float64 when no rows
 // may match.
 func (q *Query) Avg[V any](ctx context.Context, column string) (V, error) {
-	return aggregated[V](ctx, q, "avg(%s)", column)
+	format := "avg(%s)"
+	if q.conn(ctx).dialect == SQLServer {
+		format = "avg(cast(%s as float))"
+	}
+
+	return aggregated[V](ctx, q, format, column)
 }
 
 // Min returns the minimum value of column across matching rows as V. Use a

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"go/parser"
 	"go/token"
 	"io"
@@ -25,6 +26,7 @@ import (
 	"go.laravel.com/db/mysql"
 	"go.laravel.com/db/postgres"
 	"go.laravel.com/db/sqlite"
+	"go.laravel.com/db/sqlserver"
 )
 
 func createTable(name string) func(ctx context.Context) error {
@@ -48,7 +50,7 @@ func migratingApp(t *testing.T, dir, databaseURL string, env config.Environment,
 	cfg.App.Key = crypt.GenerateKey(cfg.App.Cipher)
 	cfg.App.BasePath = dir
 	cfg.Database.URL = databaseURL
-	app, err := New(Options{Config: cfg, Drivers: []db.Driver{sqlite.Driver, postgres.Driver, mysql.Driver}, Migrations: migrations})
+	app, err := New(Options{Config: cfg, Drivers: []db.Driver{sqlite.Driver, postgres.Driver, mysql.Driver, sqlserver.Driver}, Migrations: migrations})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -355,6 +357,7 @@ func eachNewDatabase(t *testing.T, test func(t *testing.T, databaseURL string)) 
 		{"sqlite", "sqlite:database.sqlite"},
 		{"postgres", os.Getenv("LARAVEL_TEST_POSTGRES_URL")},
 		{"mysql", os.Getenv("LARAVEL_TEST_MYSQL_URL")},
+		{"sqlserver", os.Getenv("LARAVEL_TEST_SQLSERVER_URL")},
 	} {
 		t.Run(server.connection, func(t *testing.T) {
 			if server.url == "" {
@@ -370,14 +373,23 @@ func eachNewDatabase(t *testing.T, test func(t *testing.T, databaseURL string)) 
 				t.Fatal(err)
 			}
 			name := "laravel_dump_" + strings.ReplaceAll(time.Now().Format("150405.000000"), ".", "")
-			u.Path = "/" + name
-			if err := db.CreateDatabase(t.Context(), db.Config{URL: u.String()}, mysql.Driver, postgres.Driver); err != nil {
+			if q := u.Query(); q.Has("database") {
+				q.Set("database", name)
+				u.RawQuery = q.Encode()
+			} else {
+				u.Path = "/" + name
+			}
+			if err := db.CreateDatabase(t.Context(), db.Config{URL: u.String()}, mysql.Driver, postgres.Driver, sqlserver.Driver); err != nil {
 				t.Fatal(err)
 			}
 			t.Cleanup(func() {
-				conn, err := db.Open(db.Config{URL: server.url}, mysql.Driver, postgres.Driver)
+				conn, err := db.Open(db.Config{URL: server.url}, mysql.Driver, postgres.Driver, sqlserver.Driver)
 				if err == nil {
-					_, _ = conn.Exec(context.Background(), "drop database if exists "+conn.Dialect().Quote(name))
+					drop := "drop database if exists " + conn.Dialect().Quote(name)
+					if conn.Dialect() == db.SQLServer {
+						drop = fmt.Sprintf("if db_id(N'%s') is not null begin alter database %s set single_user with rollback immediate; drop database %s; end", name, conn.Dialect().Quote(name), conn.Dialect().Quote(name))
+					}
+					_, _ = conn.Exec(context.Background(), drop)
 					_ = conn.Close()
 				}
 			})

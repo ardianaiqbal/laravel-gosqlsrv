@@ -1,6 +1,7 @@
 package model_test
 
 import (
+	"context"
 	"errors"
 	"slices"
 	"strings"
@@ -170,9 +171,29 @@ func TestWritesTakeThePlainValueOfAnEncryptedColumn(t *testing.T) {
 			t.Errorf("after Save, the token decrypts to %q and the model holds %q", token, vault.Token.Value)
 		}
 
-		created, _, err := model.FirstOrCreate[Vault](ctx, db.Values{"id": vault.ID + 100}, db.Values{"token": "ghp_created"})
-		if err != nil {
-			t.Fatal(err)
+		var (
+			created Vault
+			err     error
+		)
+		if conn.Dialect() == db.SQLServer {
+			if err = db.Transaction(ctx, func(ctx context.Context) error {
+				if _, err := db.From(ctx).Exec(ctx, "set identity_insert [modeltest_vaults] on"); err != nil {
+					return err
+				}
+				created, _, err = model.FirstOrCreate[Vault](ctx, db.Values{"id": vault.ID + 100}, db.Values{"token": "ghp_created"})
+				if err != nil {
+					return err
+				}
+				_, err = db.From(ctx).Exec(ctx, "set identity_insert [modeltest_vaults] off")
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
+		} else {
+			created, _, err = model.FirstOrCreate[Vault](ctx, db.Values{"id": vault.ID + 100}, db.Values{"token": "ghp_created"})
+			if err != nil {
+				t.Fatal(err)
+			}
 		}
 		if token, _, _ := stored(t, conn, current, created.ID); token != "ghp_created" || created.Token.Value != "ghp_created" {
 			t.Errorf("FirstOrCreate stored %q and loaded %q", token, created.Token.Value)

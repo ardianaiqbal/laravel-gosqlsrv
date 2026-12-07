@@ -22,6 +22,7 @@ import (
 	"go.laravel.com/db/mysql"
 	"go.laravel.com/db/postgres"
 	"go.laravel.com/db/sqlite"
+	"go.laravel.com/db/sqlserver"
 	"go.laravel.com/event"
 	"go.laravel.com/internal/scope"
 	"go.laravel.com/model"
@@ -62,6 +63,7 @@ func eachWithListener(t *testing.T, test func(t *testing.T, conn *db.DB, capture
 		{"postgres", os.Getenv("LARAVEL_TEST_POSTGRES_URL")},
 		{"mysql", mysqlURL},
 		{"mariadb", strings.Replace(mysqlURL, "mysql://", "mariadb://", 1)},
+		{"sqlserver", os.Getenv("LARAVEL_TEST_SQLSERVER_URL")},
 	}
 
 	for _, u := range urls {
@@ -79,16 +81,20 @@ func eachWithListener(t *testing.T, test func(t *testing.T, conn *db.DB, capture
 						recorded = append(recorded, strings.ToLower(q.SQL))
 					}
 				},
-			}, postgres.Driver, mysql.Driver, sqlite.Driver)
+			}, postgres.Driver, mysql.Driver, sqlite.Driver, sqlserver.Driver)
 			if err != nil {
 				t.Fatal(err)
 			}
 			t.Cleanup(func() { _ = conn.Close() })
 
+			body := "text"
+			if conn.Dialect() == db.SQLServer {
+				body = "nvarchar(max)"
+			}
 			id, timestamp := dialectColumns(conn)
 			for _, statement := range []string{
 				"drop table if exists modeltest_posts",
-				"create table modeltest_posts (id " + id + ", title varchar(255) not null, slug varchar(255) not null unique, body text null, votes integer not null default 0, status varchar(20) not null default 'draft', published_at " + timestamp + " null, created_at " + timestamp + " null, updated_at " + timestamp + " null)",
+				"create table modeltest_posts (id " + id + ", title varchar(255) not null, slug varchar(255) not null unique, body " + body + " null, votes integer not null default 0, status varchar(20) not null default 'draft', published_at " + timestamp + " null, created_at " + timestamp + " null, updated_at " + timestamp + " null)",
 				"drop table if exists modeltest_follows",
 				"create table modeltest_follows (id " + id + ", user_id integer not null, followed_id integer not null, created_at " + timestamp + " null, unique (user_id, followed_id))",
 				"drop table if exists modeltest_tickets",
@@ -128,6 +134,8 @@ func dialectColumns(conn *db.DB) (id, timestamp string) {
 		return "bigserial primary key", "timestamp(6)"
 	case db.MySQL, db.MariaDB:
 		return "bigint unsigned auto_increment primary key", "datetime(6)"
+	case db.SQLServer:
+		return "bigint identity(1,1) primary key", "datetime2(6)"
 	default:
 		return "integer primary key autoincrement", "datetime"
 	}
@@ -1997,7 +2005,11 @@ func TestModelsKeepWorkingAfterAColumnIsAdded(t *testing.T) {
 		// Add columns while pooled connections hold those prepared statements,
 		// as happens during a rolling deploy migration.
 		for _, table := range []string{"modeltest_posts", "modeltest_tickets", "modeltest_orders"} {
-			if _, err := conn.Exec(ctx, "alter table "+table+" add column extra_note varchar(255) null"); err != nil {
+			stmt := "alter table " + table + " add column extra_note varchar(255) null"
+			if conn.Dialect() == db.SQLServer {
+				stmt = "alter table " + table + " add extra_note varchar(255) null"
+			}
+			if _, err := conn.Exec(ctx, stmt); err != nil {
 				t.Fatalf("alter table %s: %v", table, err)
 			}
 		}

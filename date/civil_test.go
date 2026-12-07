@@ -11,6 +11,7 @@ import (
 	"go.laravel.com/db/mysql"
 	"go.laravel.com/db/postgres"
 	"go.laravel.com/db/sqlite"
+	"go.laravel.com/db/sqlserver"
 )
 
 func TestDateArithmeticFollowsTheCalendar(t *testing.T) {
@@ -75,12 +76,13 @@ func TestDatesReadAndWriteDateColumns(t *testing.T) {
 		{"sqlite", "sqlite://" + t.TempDir() + "/dates.sqlite"},
 		{"postgres", os.Getenv("LARAVEL_TEST_POSTGRES_URL")},
 		{"mysql", os.Getenv("LARAVEL_TEST_MYSQL_URL")},
+		{"sqlserver", os.Getenv("LARAVEL_TEST_SQLSERVER_URL")},
 	} {
 		t.Run(u.name, func(t *testing.T) {
 			if u.url == "" {
 				t.Skip("no database URL is set")
 			}
-			conn, err := db.Open(db.Config{URL: u.url}, postgres.Driver, mysql.Driver, sqlite.Driver)
+			conn, err := db.Open(db.Config{URL: u.url}, postgres.Driver, mysql.Driver, sqlite.Driver, sqlserver.Driver)
 			if err != nil {
 				t.Fatal(err)
 			}

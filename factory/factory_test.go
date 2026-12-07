@@ -12,6 +12,7 @@ import (
 	"go.laravel.com/db/mysql"
 	"go.laravel.com/db/postgres"
 	"go.laravel.com/db/sqlite"
+	"go.laravel.com/db/sqlserver"
 	"go.laravel.com/factory"
 	"go.laravel.com/model"
 )
@@ -85,12 +86,13 @@ func each(t *testing.T, test func(t *testing.T, conn *db.DB, fake *factory.Faker
 		{"sqlite", "sqlite::memory:"},
 		{"postgres", os.Getenv("LARAVEL_TEST_POSTGRES_URL")},
 		{"mysql", os.Getenv("LARAVEL_TEST_MYSQL_URL")},
+		{"sqlserver", os.Getenv("LARAVEL_TEST_SQLSERVER_URL")},
 	} {
 		t.Run(u.name, func(t *testing.T) {
 			if u.url == "" {
 				t.Skip("no database URL is set")
 			}
-			conn, err := db.Open(db.Config{URL: u.url, MaxConnections: 1}, postgres.Driver, mysql.Driver, sqlite.Driver)
+			conn, err := db.Open(db.Config{URL: u.url, MaxConnections: 1}, postgres.Driver, mysql.Driver, sqlite.Driver, sqlserver.Driver)
 			if err != nil {
 				t.Fatal(err)
 			}

@@ -19,6 +19,7 @@ import (
 	"go.laravel.com/db/mysql"
 	"go.laravel.com/db/postgres"
 	"go.laravel.com/db/sqlite"
+	"go.laravel.com/db/sqlserver"
 	"go.laravel.com/event"
 	"go.laravel.com/laraveltest"
 	"go.laravel.com/model"
@@ -81,17 +82,19 @@ func (counted) SearchNeedsReindex(e model.Updated[counted]) bool {
 	return ok
 }
 
-var drivers = []db.Driver{sqlite.Driver, postgres.Driver, mysql.Driver}
+var drivers = []db.Driver{sqlite.Driver, postgres.Driver, mysql.Driver, sqlserver.Driver}
 
 // databases are the databases that tests run on: SQLite, and PostgreSQL,
-// MySQL, and MariaDB when LARAVEL_TEST_POSTGRES_URL, LARAVEL_TEST_MYSQL_URL,
-// and LARAVEL_TEST_MARIADB_URL are set.
+// MySQL, MariaDB, and SQL Server when LARAVEL_TEST_POSTGRES_URL,
+// LARAVEL_TEST_MYSQL_URL, LARAVEL_TEST_MARIADB_URL, and
+// LARAVEL_TEST_SQLSERVER_URL are set.
 func databases(t *testing.T) []struct{ name, url string } {
 	return []struct{ name, url string }{
 		{"sqlite", "sqlite://" + filepath.Join(t.TempDir(), "database.sqlite")},
 		{"postgres", os.Getenv("LARAVEL_TEST_POSTGRES_URL")},
 		{"mysql", os.Getenv("LARAVEL_TEST_MYSQL_URL")},
 		{"mariadb", os.Getenv("LARAVEL_TEST_MARIADB_URL")},
+		{"sqlserver", os.Getenv("LARAVEL_TEST_SQLSERVER_URL")},
 	}
 }
 
@@ -160,7 +163,7 @@ func createTables(t *testing.T, conn *db.DB) {
 			table.Boolean("published")
 			table.BigInteger("views").Default(0)
 			table.Timestamps()
-			if conn.Dialect() != db.SQLite {
+			if conn.Dialect() != db.SQLite && conn.Dialect() != db.SQLServer {
 				table.FullText("body")
 			}
 		},
@@ -357,8 +360,8 @@ func TestSearchesFilterSortAndLimit(t *testing.T) {
 
 func TestTheDatabaseEngineRanksFullTextMatches(t *testing.T) {
 	eachDatabase(t, func(t *testing.T, cfg *config.Config, conn *db.DB) {
-		if conn.Dialect() == db.SQLite {
-			t.Skip("SQLite has no full-text search to rank by")
+		if conn.Dialect() == db.SQLite || conn.Dialect() == db.SQLServer {
+			t.Skip("no full-text search to rank by")
 		}
 		ctx := newClient(t, cfg).Context()
 		_, _, posts := seed(t, ctx)

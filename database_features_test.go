@@ -20,6 +20,7 @@ import (
 	"go.laravel.com/db/mysql"
 	"go.laravel.com/db/postgres"
 	"go.laravel.com/db/sqlite"
+	"go.laravel.com/db/sqlserver"
 	"go.laravel.com/laraveltest"
 	"go.laravel.com/lottery"
 	"go.laravel.com/middleware"
@@ -43,6 +44,7 @@ func eachDatabase(t *testing.T, test func(t *testing.T, cfg *config.Config, conn
 		{"sqlite", "sqlite://" + filepath.Join(t.TempDir(), "database.sqlite")},
 		{"postgres", os.Getenv("LARAVEL_TEST_POSTGRES_URL")},
 		{"mysql", os.Getenv("LARAVEL_TEST_MYSQL_URL")},
+		{"sqlserver", os.Getenv("LARAVEL_TEST_SQLSERVER_URL")},
 	} {
 		t.Run(u.name, func(t *testing.T) {
 			if u.url == "" {
@@ -64,7 +66,7 @@ func eachDatabase(t *testing.T, test func(t *testing.T, cfg *config.Config, conn
 	}
 }
 
-var databaseDrivers = []db.Driver{sqlite.Driver, postgres.Driver, mysql.Driver}
+var databaseDrivers = []db.Driver{sqlite.Driver, postgres.Driver, mysql.Driver, sqlserver.Driver}
 
 func createFeatureTables(t *testing.T, conn *db.DB) {
 	t.Helper()
@@ -75,6 +77,8 @@ func createFeatureTables(t *testing.T, conn *db.DB) {
 		id, datetime = "bigserial primary key", "timestamp(6)"
 	case db.MySQL, db.MariaDB:
 		id, text, datetime = "bigint unsigned auto_increment primary key", "mediumtext", "datetime(6)"
+	case db.SQLServer:
+		id, text, datetime = "bigint identity(1,1) primary key", "nvarchar(max)", "datetime2(6)"
 	}
 	key := conn.Dialect().Quote("key")
 

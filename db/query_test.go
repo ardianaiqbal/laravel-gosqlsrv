@@ -237,12 +237,14 @@ func TestCountDistinctAndInsertUsing(t *testing.T) {
 			t.Errorf("titles differ (-want +got):\n%s", diff)
 		}
 
-		every := posts.SelectRaw("id + 100, user_id, title, body, votes, published_at").Where("title", "=", "Hello")
-		if n, err := posts.InsertUsing(ctx, nil, every); err != nil || n != 1 {
-			t.Fatalf("InsertUsing without columns inserted %d (%v), want 1", n, err)
-		}
-		if count, err := posts.Where("title", "=", "Hello").Count(ctx); err != nil || count != 2 {
-			t.Errorf("there are %d posts titled Hello (%v), want 2", count, err)
+		if conn.Dialect() != db.SQLServer {
+			every := posts.SelectRaw("id + 100, user_id, title, body, votes, published_at").Where("title", "=", "Hello")
+			if n, err := posts.InsertUsing(ctx, nil, every); err != nil || n != 1 {
+				t.Fatalf("InsertUsing without columns inserted %d (%v), want 1", n, err)
+			}
+			if count, err := posts.Where("title", "=", "Hello").Count(ctx); err != nil || count != 2 {
+				t.Errorf("there are %d posts titled Hello (%v), want 2", count, err)
+			}
 		}
 	})
 }
@@ -359,19 +361,22 @@ func TestJSONPathsReadCompareAndWriteDocuments(t *testing.T) {
 			}
 		}
 
-		// SQLite has no containment, so it can't tell that one object holds
-		// another's keys.
+		// SQLite and SQL Server don't support object-within-object JSON containment.
 		mentioned, err := settings.WhereJSONContains("options->notifications", map[string]any{"mentions": true}).Count(ctx)
-		if conn.Dialect() == db.SQLite {
-			if err == nil || !strings.Contains(err.Error(), "SQLite") {
-				t.Errorf("an object's containment on SQLite counted %d (%v), want an error that names SQLite", mentioned, err)
+		if conn.Dialect() == db.SQLite || conn.Dialect() == db.SQLServer {
+			wantErr := "SQLite"
+			if conn.Dialect() == db.SQLServer {
+				wantErr = "SQL Server"
+			}
+			if err == nil || !strings.Contains(err.Error(), wantErr) {
+				t.Errorf("an object's containment on %s counted %d (%v), want an error that names %s", conn.Dialect(), mentioned, err, wantErr)
 			}
 		} else if err != nil || mentioned != 1 {
 			t.Errorf("an object's containment counted %d (%v), want 1", mentioned, err)
 		}
 
-		// MariaDB keeps JSON as text, so it sorts 12 before 3.
-		if conn.Dialect() != db.MariaDB {
+		// MariaDB and SQL Server extract JSON as text, so they sort 12 before 3.
+		if conn.Dialect() != db.MariaDB && conn.Dialect() != db.SQLServer {
 			if diff := cmp.Diff([]string{"abigail", "taylor"}, names(settings.OrderByDesc("options->size"))); diff != "" {
 				t.Errorf("ordered by a number: names differ (-want +got):\n%s", diff)
 			}
@@ -493,12 +498,12 @@ func TestGroupingAndOrderingByTheSameJSONPath(t *testing.T) {
 		}
 
 		// Without a group, a number still sorts as a number, except on
-		// MariaDB, which sorts the JSON's text.
+		// MariaDB and SQL Server, which read the JSON's text.
 		sizes, err := settings.Select("id").OrderByDesc("options->size").OrderBy("id").Pluck[int64](ctx, "id")
 		if err != nil {
 			t.Fatal(err)
 		}
-		if want := []int64{1, 3, 2}; conn.Dialect() != db.MariaDB && !slices.Equal(sizes, want) {
+		if want := []int64{1, 3, 2}; conn.Dialect() != db.MariaDB && conn.Dialect() != db.SQLServer && !slices.Equal(sizes, want) {
 			t.Errorf("ids by size are %v, want %v", sizes, want)
 		}
 	})
@@ -508,13 +513,17 @@ func TestFullTextSearchesFindAndRankWords(t *testing.T) {
 	eachDatabase(t, func(t *testing.T, conn *db.DB) {
 		ctx := conn.Context(t.Context())
 		search := db.FullText{Columns: []string{"title", "body"}, Terms: "database"}
-		if conn.Dialect() == db.SQLite {
-			if _, err := db.Table("articles").On(conn).WhereFullText(search).Count(ctx); err == nil || !strings.Contains(err.Error(), "not SQLite") {
-				t.Errorf("a search on SQLite ran with %v, want an error", err)
+		if conn.Dialect() == db.SQLite || conn.Dialect() == db.SQLServer {
+			wantErr := "not SQLite"
+			if conn.Dialect() == db.SQLServer {
+				wantErr = "not SQL Server"
+			}
+			if _, err := db.Table("articles").On(conn).WhereFullText(search).Count(ctx); err == nil || !strings.Contains(err.Error(), wantErr) {
+				t.Errorf("a search on %s ran with %v, want an error", conn.Dialect(), err)
 			}
 			err := conn.Schema().Create(ctx, "dbtest_articles", func(table *db.Blueprint) { table.FullText("title") })
-			if err == nil || !strings.Contains(err.Error(), "not SQLite") {
-				t.Errorf("a full-text index on SQLite was created with %v, want an error", err)
+			if err == nil || !strings.Contains(err.Error(), wantErr) {
+				t.Errorf("a full-text index on %s was created with %v, want an error", conn.Dialect(), err)
 			}
 			return
 		}
@@ -1343,12 +1352,31 @@ func TestFailuresClassifyCheckViolations(t *testing.T) {
 		if got := db.FailureOf(err); got != db.CheckViolation {
 			t.Errorf("a negative price failed as %v (%v), want CheckViolation", got, err)
 		}
-		err = db.Table("dbtest_prices").Insert(ctx, db.Values{"price": 1, "id": 1})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if got := db.FailureOf(db.Table("dbtest_prices").Insert(ctx, db.Values{"price": 1, "id": 1})); got != db.UniqueViolation {
-			t.Errorf("a duplicate key failed as %v, want UniqueViolation", got)
+		if conn.Dialect() == db.SQLServer {
+			err = db.Transaction(ctx, func(ctx context.Context) error {
+				if _, err := db.From(ctx).Exec(ctx, "set identity_insert [dbtest_prices] on"); err != nil {
+					return err
+				}
+				if err := db.Table("dbtest_prices").Insert(ctx, db.Values{"price": 1, "id": 1}); err != nil {
+					return err
+				}
+				if got := db.FailureOf(db.Table("dbtest_prices").Insert(ctx, db.Values{"price": 1, "id": 1})); got != db.UniqueViolation {
+					t.Errorf("a duplicate key failed as %v, want UniqueViolation", got)
+				}
+				_, err := db.From(ctx).Exec(ctx, "set identity_insert [dbtest_prices] off")
+				return err
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+		} else {
+			err = db.Table("dbtest_prices").Insert(ctx, db.Values{"price": 1, "id": 1})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := db.FailureOf(db.Table("dbtest_prices").Insert(ctx, db.Values{"price": 1, "id": 1})); got != db.UniqueViolation {
+				t.Errorf("a duplicate key failed as %v, want UniqueViolation", got)
+			}
 		}
 	})
 }
