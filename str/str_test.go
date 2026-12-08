@@ -20,6 +20,11 @@ func TestStrings(t *testing.T) {
 		{"Headline from snake case", str.Headline("first_name"), "First Name"},
 		{"Snake keeps capitals in a row together", str.Snake("UserID"), "user_id"},
 		{"Snake splits an acronym from the next word", str.Snake("HTTPServer"), "http_server"},
+		{"Snake keeps a plural acronym together", str.Snake("UserIDs"), "user_ids"},
+		{"Snake keeps a plural acronym before the next word", str.Snake("APIsEnabled"), "apis_enabled"},
+		{"Snake still splits an acronym from a word starting with s", str.Snake("URLSafe"), "url_safe"},
+		{"Kebab keeps a plural acronym together", str.Kebab("PhotoURLs"), "photo-urls"},
+		{"Headline keeps a plural acronym together", str.Headline("UserIDs"), "User Ids"},
 		{"Snake from words", str.Snake("create posts-table"), "create_posts_table"},
 		{"Kebab", str.Kebab("BlogPost"), "blog-post"},
 		{"Studly", str.Studly("blog_post"), "BlogPost"},
@@ -171,6 +176,29 @@ func TestPlurals(t *testing.T) {
 		}
 		if got := str.Singular(plural); got != singular {
 			t.Errorf("Singular(%q) = %q, want %q", plural, got, singular)
+		}
+	}
+
+	for singular, plural := range map[string]string{
+		"UserID":     "UserIDs",
+		"PhotoURL":   "PhotoURLs",
+		"user_ID":    "user_IDs",
+		"UserAPI":    "UserAPIs",
+		"UserCPU":    "UserCPUs",
+		"UserBUS":    "UserBUSES",
+		"user_CHILD": "user_CHILDREN",
+	} {
+		if got := str.Plural(singular); got != plural {
+			t.Errorf("Plural(%q) = %q, want %q", singular, got, plural)
+		}
+		if got := str.Singular(plural); got != singular {
+			t.Errorf("Singular(%q) = %q, want %q", plural, got, singular)
+		}
+	}
+
+	for _, word := range []string{"UserIDS", "UserSMS", "UserNEWS"} {
+		if got := str.Plural(word); got != word {
+			t.Errorf("Plural(%q) = %q, want it unchanged", word, got)
 		}
 	}
 

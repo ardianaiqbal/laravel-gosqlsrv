@@ -60,8 +60,9 @@ jobs:
           test -n "$cid"
           docker exec "$cid" /opt/mssql-tools18/bin/sqlcmd -S 127.0.0.1 -U sa -P Password123_ -C -Q "IF DB_ID(N'laravel') IS NULL CREATE DATABASE [laravel]; ALTER DATABASE [laravel] SET READ_COMMITTED_SNAPSHOT ON;"
       # The schema dump tests run each database's command-line client, and
-      # pg_dump must be at least as new as the PostgreSQL 18 server.
-      - run: sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y && sudo apt-get install -y postgresql-client-18 sqlite3 mysql-client
+      # pg_dump must be at least as new as the PostgreSQL 18 server. The runner
+      # already has MySQL, and upgrading mysql-server fails to start it.
+      - run: sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y && sudo apt-get install -y --no-upgrade postgresql-client-18 sqlite3 mysql-client
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:

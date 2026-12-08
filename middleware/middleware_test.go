@@ -34,12 +34,14 @@ type testScope struct {
 	encrypter *crypt.Encrypter
 	cipherErr error
 	urls      *urls.Generator
+	clock     *scope.Clock
 }
 
 func (s testScope) Config() *config.Config               { return s.cfg }
 func (s testScope) Logger() *slog.Logger                 { return s.logger }
 func (s testScope) Encrypter() (*crypt.Encrypter, error) { return s.encrypter, s.cipherErr }
 func (s testScope) URLs() *urls.Generator                { return s.urls }
+func (s testScope) Clock() *scope.Clock                  { return s.clock }
 
 // newKernel returns a web.Kernel wired with a minimal test scope providing
 // config, encryption, and URL generation.
@@ -57,6 +59,8 @@ func newKernel(cfg *config.Config, handler web.Handler, routes func(name string)
 		Lookup:       routes,
 	}
 
+	clock := &scope.Clock{}
+
 	return &web.Kernel{
 		Config:  cfg,
 		Handler: handler,
@@ -68,6 +72,7 @@ func newKernel(cfg *config.Config, handler web.Handler, routes func(name string)
 				encrypter: encrypter,
 				cipherErr: encrypterErr,
 				urls:      generator.WithRoot(r.Root()),
+				clock:     clock,
 			})
 		},
 	}

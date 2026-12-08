@@ -1159,6 +1159,178 @@ func TestStatementSavepointsCommitsAfterAHandledFailedStatement(t *testing.T) {
 	}
 }
 
+func TestSavepointsDoNotNest(t *testing.T) {
+	url := os.Getenv("LARAVEL_TEST_POSTGRES_URL")
+	if url == "" {
+		t.Skip("LARAVEL_TEST_POSTGRES_URL isn't set")
+	}
+	for _, savepoints := range []bool{true, false} {
+		t.Run(fmt.Sprintf("StatementSavepoints %v", savepoints), func(t *testing.T) {
+			conn, err := db.Open(db.Config{URL: url, StatementSavepoints: savepoints}, drivers...)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = conn.Close() })
+
+			ctx := conn.Context(t.Context())
+			if err := conn.Schema().DropIfExists(ctx, "dbtest_unnested"); err != nil {
+				t.Fatal(err)
+			}
+			if err := conn.Schema().Create(ctx, "dbtest_unnested", func(table *db.Blueprint) {
+				table.Integer("id").Primary()
+			}); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = conn.Schema().DropIfExists(context.Background(), "dbtest_unnested") })
+
+			err = db.Transaction(ctx, func(ctx context.Context) error {
+				// RefreshDatabase hands the application a copy of its transaction.
+				app := db.From(ctx).AsCommitted().Context(ctx)
+				for i := range 200 {
+					if _, err := db.Table("dbtest_unnested").Count([]context.Context{ctx, app}[i%2]); err != nil {
+						return err
+					}
+				}
+				declined := errors.New("declined")
+				for range 100 {
+					err := db.Transaction(ctx, func(ctx context.Context) error {
+						if err := db.Table("dbtest_unnested").Insert(ctx, db.Values{"id": 2}); err != nil {
+							return err
+						}
+						return declined
+					})
+					if !errors.Is(err, declined) {
+						return fmt.Errorf("the declined nested transaction returned %v", err)
+					}
+				}
+				if err := db.Table("dbtest_unnested").Insert(ctx, db.Values{"id": 1}); err != nil {
+					return err
+				}
+				ids, err := db.SelectOne[int](ctx, "select count(*) from pg_locks where pid = pg_backend_pid() and locktype = 'transactionid'")
+				if err != nil {
+					return err
+				}
+				if ids != 1 {
+					t.Errorf("the transaction holds %d transaction ID locks after 200 reads, 100 rolled-back nested transactions, and a write, want only its own", ids)
+				}
+				return nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestStatementSavepointsKeepNestedTransactions(t *testing.T) {
+	url := os.Getenv("LARAVEL_TEST_POSTGRES_URL")
+	if url == "" {
+		t.Skip("LARAVEL_TEST_POSTGRES_URL isn't set")
+	}
+	conn, err := db.Open(db.Config{URL: url, StatementSavepoints: true}, drivers...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+
+	ctx := conn.Context(t.Context())
+	if err := conn.Schema().DropIfExists(ctx, "dbtest_nested"); err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.Schema().Create(ctx, "dbtest_nested", func(table *db.Blueprint) {
+		table.Integer("id").Primary()
+	}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.Schema().DropIfExists(context.Background(), "dbtest_nested") })
+
+	insert := func(ctx context.Context, id int) error {
+		return db.Table("dbtest_nested").Insert(ctx, db.Values{"id": id})
+	}
+	declined := errors.New("declined")
+	nested := func(ctx context.Context) error {
+		if err := insert(ctx, 1); err != nil {
+			return err
+		}
+		err := db.Transaction(ctx, func(ctx context.Context) error {
+			if err := insert(ctx, 2); err != nil {
+				return err
+			}
+			if err := insert(ctx, 3); err != nil {
+				return err
+			}
+			return declined
+		})
+		if !errors.Is(err, declined) {
+			return fmt.Errorf("the declined nested transaction returned %v", err)
+		}
+		if err := insert(ctx, 4); err != nil {
+			return err
+		}
+		err = db.Transaction(ctx, func(ctx context.Context) error {
+			if err := insert(ctx, 5); err != nil {
+				return err
+			}
+			return insert(ctx, 6)
+		})
+		if err != nil {
+			return fmt.Errorf("the nested transaction returned %v", err)
+		}
+		err = db.Transaction(ctx, func(ctx context.Context) error {
+			if err := insert(ctx, 7); err != nil {
+				return err
+			}
+			if err := insert(ctx, 7); !db.IsUniqueViolation(err) {
+				return fmt.Errorf("inserting 7 again returned %v, want UniqueViolation", err)
+			}
+			return nil
+		})
+		if err == nil {
+			return errors.New("the nested transaction committed after a failed statement")
+		}
+		return insert(ctx, 8)
+	}
+	want := []int{1, 4, 5, 6, 8}
+
+	for name, begin := range map[string]func(*db.DB) *db.DB{
+		"transaction":           func(tx *db.DB) *db.DB { return tx },
+		"committed transaction": (*db.DB).AsCommitted,
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := db.Table("dbtest_nested").Delete(ctx); err != nil {
+				t.Fatal(err)
+			}
+			tx, err := conn.Begin(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			app := begin(tx)
+			if err := insert(tx.Context(ctx), 0); err != nil {
+				t.Fatal(err)
+			}
+			if err := nested(app.Context(ctx)); err != nil {
+				_ = tx.Rollback(ctx)
+				t.Fatal(err)
+			}
+			if err := insert(tx.Context(ctx), 9); err != nil {
+				_ = tx.Rollback(ctx)
+				t.Fatal(err)
+			}
+			if err := tx.Commit(ctx); err != nil {
+				t.Fatal(err)
+			}
+
+			ids, err := db.Select[int](ctx, "select id from dbtest_nested order by id")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if want := append(append([]int{0}, want...), 9); !slices.Equal(ids, want) {
+				t.Errorf("committed ids %v, want %v", ids, want)
+			}
+		})
+	}
+}
+
 func TestSelectStarKeepsWorkingOnPostgresAfterAColumnIsAdded(t *testing.T) {
 	url := os.Getenv("LARAVEL_TEST_POSTGRES_URL")
 	if url == "" {

@@ -407,16 +407,19 @@ func PreserveBigIntegers(r *web.Request, enabled ...bool) {
 // PreserveFragment tells the Inertia client to carry the original URL fragment
 // (such as #install) onto the redirect destination returned by r. Because
 // browsers do not send URL fragments to the server, the client applies it
-// after the redirect. It panics if the route does not have session middleware.
+// after the redirect. The session keeps the request until the next page
+// renders, so it survives any further redirects on the way. It panics if the
+// route does not have session middleware.
 func PreserveFragment(r *web.Request) {
-	r.Session().Flash(preserveFragmentKey, true)
+	r.Session().Put(preserveFragmentKey, true)
 }
 
 // ClearHistory instructs the client to discard encrypted browser history on
-// the next rendered page, such as after a user signs out. It panics if the
-// route does not have session middleware.
+// the next rendered page, such as after a user signs out. The session keeps
+// the request until that page renders, so it survives any redirects on the
+// way. It panics if the route does not have session middleware.
 func ClearHistory(r *web.Request) {
-	r.Session().Flash(clearHistoryKey, true)
+	r.Session().Put(clearHistoryKey, true)
 }
 
 // serverRender renders the page with the SSR server, when INERTIA_SSR is

@@ -166,15 +166,18 @@ func (d *storeDriver) load(r *web.Request, id string) (*session.Session, error) 
 	if err != nil {
 		return nil, err
 	}
-	if stored != nil {
-		d.found = id
-	}
-
 	if collector, ok := d.store.(session.GarbageCollector); ok && config.From(r).Session.Lottery.Draw(r) {
 		if err := collector.CollectGarbage(r.Context()); err != nil {
 			r.Report(err)
 		}
 	}
+
+	// Never adopt an ID the store doesn't hold: a client-chosen, expired,
+	// or destroyed ID gets a fresh server-generated session ID instead.
+	if stored == nil {
+		return session.New("", nil), nil
+	}
+	d.found = id
 
 	if d.encrypter != nil {
 		// A payload encrypted with a key the application no longer has

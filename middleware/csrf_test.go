@@ -2,6 +2,7 @@ package middleware_test
 
 import (
 	"bytes"
+	"errors"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
@@ -46,13 +47,22 @@ func TestRequestsThatChangeStateNeedTheSessionsToken(t *testing.T) {
 	client := serveCSRF(t, middleware.ValidateCSRFToken{})
 	token := csrfToken(client)
 
-	client.Post("/profile", nil).AssertStatus(419).AssertSee("Page Expired")
-	client.PostJSON("/profile", nil).AssertStatus(419).AssertJSONPath("message", "CSRF token mismatch.")
-	client.Post("/profile", url.Values{"_token": {"wrong"}}).AssertStatus(419)
-	client.WithHeader("X-CSRF-TOKEN", token+"x").Post("/profile", nil).AssertStatus(419)
+	failed := client.Post("/profile", nil).
+		AssertForbidden().
+		AssertHeader("X-CSRF-Error", "token-mismatch").
+		AssertSee("CSRF token mismatch.")
+	if !errors.Is(failed.Cause, middleware.ErrCSRFTokenMismatch) {
+		t.Errorf("failed CSRF response cause was %v, want middleware.ErrCSRFTokenMismatch", failed.Cause)
+	}
+	client.PostJSON("/profile", nil).
+		AssertForbidden().
+		AssertHeader("X-CSRF-Error", "token-mismatch").
+		AssertJSONPath("message", "CSRF token mismatch.")
+	client.Post("/profile", url.Values{"_token": {"wrong"}}).AssertForbidden()
+	client.WithHeader("X-CSRF-TOKEN", token+"x").Post("/profile", nil).AssertForbidden()
 
 	client.Post("/profile", url.Values{"_token": {token}}).AssertOK().AssertSee("saved")
-	client.Post("/profile?_token="+url.QueryEscape(token), nil).AssertStatus(419)
+	client.Post("/profile?_token="+url.QueryEscape(token), nil).AssertForbidden()
 	client.PostJSON("/profile", map[string]string{"_token": token}).AssertOK()
 	client.WithHeader("X-CSRF-TOKEN", token).Post("/profile", nil).AssertOK()
 }
@@ -76,7 +86,7 @@ func TestProtectLeavesAStandardHandlersBodyUnread(t *testing.T) {
 	client.WithHeader("X-CSRF-TOKEN", token).Do(upload(map[string]string{"name": "avatar.png"})).
 		AssertOK().
 		AssertSee("uploaded avatar.png")
-	client.Do(upload(map[string]string{"name": "avatar.png", "_token": token})).AssertStatus(419)
+	client.Do(upload(map[string]string{"name": "avatar.png", "_token": token})).AssertForbidden()
 }
 
 func TestTheTokenCookieIsReadableByJavaScriptAndAcceptedBackEncrypted(t *testing.T) {
@@ -97,7 +107,7 @@ func TestTheTokenCookieIsReadableByJavaScriptAndAcceptedBackEncrypted(t *testing
 	}
 
 	client.WithHeader("X-XSRF-TOKEN", encrypted).Post("/profile", nil).AssertOK()
-	client.WithHeader("X-XSRF-TOKEN", token).Post("/profile", nil).AssertStatus(419)
+	client.WithHeader("X-XSRF-TOKEN", token).Post("/profile", nil).AssertForbidden()
 }
 
 func TestPlainXSRFCookieIsAcceptedWhenUnencrypted(t *testing.T) {
@@ -142,7 +152,7 @@ func TestPlainXSRFCookieIsAcceptedWhenUnencrypted(t *testing.T) {
 			}
 
 			client.WithHeader("X-XSRF-TOKEN", token).Post("/profile", nil).AssertOK().AssertSee("saved")
-			client.WithHeader("X-XSRF-TOKEN", "wrong").Post("/profile", nil).AssertStatus(419)
+			client.WithHeader("X-XSRF-TOKEN", "wrong").Post("/profile", nil).AssertForbidden()
 		})
 	}
 }
@@ -154,10 +164,10 @@ func TestRequestsTheBrowserCallsSameOriginPass(t *testing.T) {
 		status  int
 	}{
 		{"same-origin", middleware.ValidateCSRFToken{}, http.StatusOK},
-		{"same-site", middleware.ValidateCSRFToken{}, 419},
+		{"same-site", middleware.ValidateCSRFToken{}, http.StatusForbidden},
 		{"same-site", middleware.ValidateCSRFToken{AllowSameSite: true}, http.StatusOK},
-		{"cross-site", middleware.ValidateCSRFToken{AllowSameSite: true}, 419},
-		{"none", middleware.ValidateCSRFToken{}, 419},
+		{"cross-site", middleware.ValidateCSRFToken{AllowSameSite: true}, http.StatusForbidden},
+		{"none", middleware.ValidateCSRFToken{}, http.StatusForbidden},
 	} {
 		client := serveCSRF(t, test.protect).WithHeader("Sec-Fetch-Site", test.site)
 
@@ -171,9 +181,13 @@ func TestOriginOnlyIgnoresTokens(t *testing.T) {
 	client := serveCSRF(t, middleware.ValidateCSRFToken{OriginOnly: true})
 	res := client.Get("/profile").AssertCookieMissing("XSRF-TOKEN")
 
-	client.WithHeader("X-CSRF-TOKEN", res.Request.Session().Token()).Post("/profile", nil).
+	failed := client.WithHeader("X-CSRF-TOKEN", res.Request.Session().Token()).Post("/profile", nil).
 		AssertForbidden().
+		AssertHeaderMissing("X-CSRF-Error").
 		AssertSee("Origin mismatch.")
+	if errors.Is(failed.Cause, middleware.ErrCSRFTokenMismatch) {
+		t.Errorf("origin-only rejection matched ErrCSRFTokenMismatch")
+	}
 	client.WithHeader("Sec-Fetch-Site", "same-origin").Post("/profile", nil).AssertOK()
 }
 
@@ -181,7 +195,7 @@ func TestExceptedPathsSkipTheCheck(t *testing.T) {
 	client := serveCSRF(t, middleware.ValidateCSRFToken{Except: []string{"webhooks/*"}})
 
 	client.Post("/webhooks/stripe", nil).AssertOK()
-	client.Post("/profile", nil).AssertStatus(419)
+	client.Post("/profile", nil).AssertForbidden()
 }
 
 func TestProtectNeedsASession(t *testing.T) {

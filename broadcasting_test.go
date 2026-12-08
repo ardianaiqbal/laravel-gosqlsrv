@@ -301,7 +301,7 @@ func TestAuthorizationRunsTheWebMiddleware(t *testing.T) {
 	user := channelUser{ID: 1}
 	authed := client.ActingAs(&user)
 	subscribe(authed, "private-orders.42").AssertOK()
-	subscribe(authed.WithHeader("Sec-Fetch-Site", "cross-site"), "private-orders.42").AssertStatus(419)
+	subscribe(authed.WithHeader("Sec-Fetch-Site", "cross-site"), "private-orders.42").AssertForbidden()
 }
 
 func TestARegisteredChannelPatternMustBeValid(t *testing.T) {

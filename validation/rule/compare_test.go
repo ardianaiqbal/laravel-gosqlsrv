@@ -2,6 +2,7 @@ package rule_test
 
 import (
 	"errors"
+	"math/big"
 	"net/netip"
 	"strings"
 	"testing"
@@ -370,6 +371,95 @@ func TestRulesCompareBoundValues(t *testing.T) {
 		})
 		if len(errs) != 0 {
 			t.Fatalf("expected distinct unexported fields to pass, got %v", errs)
+		}
+	})
+}
+
+func TestDecimalAndBigIntCompareEqualAgainstStrings(t *testing.T) {
+	type form struct {
+		Amount      numeric.Decimal `json:"amount"`
+		ID          big.Int         `json:"id"`
+		PtrID       *big.Int        `json:"ptr_id"`
+		OtherAmount any             `json:"other_amount"`
+		OtherID     any             `json:"other_id"`
+	}
+
+	amt, _ := numeric.Parse("10.00")
+	huge, _ := new(big.Int).SetString("123456789012345678901234", 10)
+	ptrHuge := new(big.Int).Set(huge)
+
+	t.Run("Confirmed and Same pass on matching strings and Different rejects equal strings", func(t *testing.T) {
+		f := form{
+			Amount:      amt,
+			ID:          *huge,
+			PtrID:       ptrHuge,
+			OtherAmount: "10",
+			OtherID:     "123456789012345678901234",
+		}
+		rules := validation.For(&f,
+			rule.Field(&f.Amount, rule.Confirmed, rule.Same(&f.OtherAmount), rule.Different(&f.OtherAmount)),
+			rule.Field(&f.OtherAmount, rule.Same(&f.Amount), rule.Different(&f.Amount)),
+			rule.Field(&f.ID, rule.Confirmed, rule.Same(&f.OtherID), rule.Different(&f.OtherID)),
+			rule.Field(&f.OtherID, rule.Same(&f.ID), rule.Different(&f.ID)),
+			rule.Field(&f.PtrID, rule.Confirmed),
+		)
+
+		errs := mustValidate(t, rules, validation.Input{
+			Data: map[string]any{
+				"amount":              "10.00",
+				"amount_confirmation": "10.00",
+				"id":                  "123456789012345678901234",
+				"id_confirmation":     "123456789012345678901234",
+				"ptr_id":              "123456789012345678901234",
+				"ptr_id_confirmation": "123456789012345678901234",
+				"other_amount":        "10",
+				"other_id":            "123456789012345678901234",
+			},
+			Target: &f,
+		})
+
+		// Confirmed and Same must pass in both directions; only Different must fail.
+		if diff := cmp.Diff([]string{"The amount field and other amount must be different."}, errs.Messages("amount")); diff != "" {
+			t.Errorf("amount errors differ (-want +got):\n%s", diff)
+		}
+		if diff := cmp.Diff([]string{"The other amount field and amount must be different."}, errs.Messages("other_amount")); diff != "" {
+			t.Errorf("other_amount errors differ (-want +got):\n%s", diff)
+		}
+		if diff := cmp.Diff([]string{"The id field and other id must be different."}, errs.Messages("id")); diff != "" {
+			t.Errorf("id errors differ (-want +got):\n%s", diff)
+		}
+		if diff := cmp.Diff([]string{"The other id field and id must be different."}, errs.Messages("other_id")); diff != "" {
+			t.Errorf("other_id errors differ (-want +got):\n%s", diff)
+		}
+		if got := errs.Messages("ptr_id"); len(got) != 0 {
+			t.Errorf("expected ptr_id Confirmed to pass, got %v", got)
+		}
+	})
+
+	t.Run("Confirmed fails on mismatched or invalid strings", func(t *testing.T) {
+		f := form{Amount: amt, ID: *huge, OtherAmount: "10.01", OtherID: "999"}
+		rules := validation.For(&f,
+			rule.Field(&f.Amount, rule.Confirmed, rule.Different(&f.OtherAmount)),
+			rule.Field(&f.ID, rule.Confirmed, rule.Different(&f.OtherID)),
+		)
+
+		errs := mustValidate(t, rules, validation.Input{
+			Data: map[string]any{
+				"amount":              "10.00",
+				"amount_confirmation": "10.01",
+				"id":                  "123456789012345678901234",
+				"id_confirmation":     "not-a-number",
+				"other_amount":        "10.01",
+				"other_id":            "999",
+			},
+			Target: &f,
+		})
+
+		if diff := cmp.Diff([]string{"The amount field confirmation does not match."}, errs.Messages("amount")); diff != "" {
+			t.Errorf("amount errors differ (-want +got):\n%s", diff)
+		}
+		if diff := cmp.Diff([]string{"The id field confirmation does not match."}, errs.Messages("id")); diff != "" {
+			t.Errorf("id errors differ (-want +got):\n%s", diff)
 		}
 	})
 }

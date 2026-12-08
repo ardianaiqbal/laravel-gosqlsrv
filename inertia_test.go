@@ -20,6 +20,7 @@ import (
 	"go.laravel.com/inertia"
 	"go.laravel.com/internal/testviews"
 	"go.laravel.com/laraveltest"
+	"go.laravel.com/middleware"
 	"go.laravel.com/pagination"
 	"go.laravel.com/routing"
 	"go.laravel.com/validation"
@@ -462,7 +463,7 @@ func TestARootViewReceivesItsOwnDataAndAPageMayKeepTheFragment(t *testing.T) {
 	visit(client).Get("/plain").AssertDontSee("preserveFragment")
 }
 
-func TestAnExpiredInertiaFormGoesBackWithTheRespondHooksFlash(t *testing.T) {
+func TestAnExpiredInertiaFormGoesBackWithTheRenderHooksFlash(t *testing.T) {
 	client := inertiaApp(t, inertiaOptions{
 		middleware: inertia.Middleware{Share: func(r *web.Request) (inertia.Props, error) {
 			return inertia.Props{"notice": r.Session().Get("notice")}, nil
@@ -470,19 +471,24 @@ func TestAnExpiredInertiaFormGoesBackWithTheRespondHooksFlash(t *testing.T) {
 		routes: func(route *routing.Router, _ *config.Config) {
 			route.Inertia("/profile", "Profile")
 			route.Patch("/profile", func(r *web.Request) *web.Response { return web.Text("saved") })
+			route.Patch("/forbidden", func(r *web.Request) *web.Response { return web.Abortf(http.StatusForbidden, "Denied.") })
 		},
-		errors: web.Errors{Respond: func(r *web.Request, res *web.Response, err error) *web.Response {
-			if res.Status == 419 && r.Header.Get("X-Inertia") != "" {
+		errors: web.Errors{Render: func(r *web.Request, err error) *web.Response {
+			if errors.Is(err, middleware.ErrCSRFTokenMismatch) && r.Header.Get("X-Inertia") != "" {
 				return web.Back().WithStatus(http.StatusSeeOther).With("notice", "The page expired. Please try again.")
 			}
-			return res
+			return nil
 		}},
 	})
 	crossSite := client.WithoutRedirects().WithHeader("Sec-Fetch-Site", "cross-site")
 
 	visit(crossSite).WithHeader("Referer", "/profile").Patch("/profile", url.Values{"_token": {"stale"}}).AssertStatus(http.StatusSeeOther).AssertRedirect("/profile")
 	visit(client).Get("/profile").AssertProp("notice", "The page expired. Please try again.")
-	crossSite.Patch("/profile", nil).AssertStatus(419)
+	crossSite.Patch("/profile", nil).AssertForbidden().AssertHeader("X-CSRF-Error", "token-mismatch")
+	visit(client.WithoutRedirects()).WithHeader("Referer", "/profile").Patch("/forbidden", nil).
+		AssertForbidden().
+		AssertHeaderMissing("X-CSRF-Error").
+		AssertSee("Denied.")
 }
 
 func TestAFuncPropMayReturnAPropOrMap(t *testing.T) {
@@ -722,6 +728,34 @@ func TestHistoryEncryptionAndClearing(t *testing.T) {
 	})
 	visit(everywhere).Get("/").AssertJSONPath("encryptHistory", true)
 	visit(everywhere).Get("/public").AssertOK().AssertDontSee("encryptHistory")
+}
+
+func TestHistoryFlagsWaitForThePageThroughRedirects(t *testing.T) {
+	client := inertiaApp(t, inertiaOptions{routes: func(route *routing.Router, _ *config.Config) {
+		route.Post("/logout", func(r *web.Request) *web.Response {
+			inertia.ClearHistory(r)
+			return web.Redirect("/")
+		})
+		route.Post("/comments", func(r *web.Request) *web.Response {
+			inertia.PreserveFragment(r)
+			return web.Redirect("/")
+		})
+		// The home page sends a guest on to the login page, as
+		// auth.Authenticate does.
+		route.Get("/", func(*web.Request) *web.Response { return web.Redirect("/login") })
+		route.Inertia("/login", "Login")
+	}})
+	client = client.WithoutRedirects()
+
+	client.Post("/logout", nil).AssertRedirect("/")
+	visit(client).Get("/").AssertRedirect("/login")
+	visit(client).Get("/login").AssertJSONPath("clearHistory", true)
+	visit(client).Get("/login").AssertOK().AssertDontSee("clearHistory")
+
+	client.Post("/comments", nil).AssertRedirect("/")
+	visit(client).Get("/").AssertRedirect("/login")
+	visit(client).Get("/login").AssertJSONPath("preserveFragment", true)
+	visit(client).Get("/login").AssertOK().AssertDontSee("preserveFragment")
 }
 
 func TestServerSideRenderingFillsTheRootView(t *testing.T) {

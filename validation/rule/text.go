@@ -615,26 +615,33 @@ func equalBoundReflect(av, bv reflect.Value, seen map[seenPair]bool) bool {
 	}
 
 	if av.CanInterface() && bv.CanInterface() {
+		if av.Type() == plainStringType && bv.Type() != plainStringType {
+			av, bv = bv, av
+		}
 		ai, bi := av.Interface(), bv.Interface()
+		isString := bv.Type() == plainStringType
 		if ta, ok := ai.(time.Time); ok {
 			if tb, ok := bi.(time.Time); ok {
 				return ta.Equal(tb)
 			}
-			if bv.Type() == plainStringType {
+			if isString {
 				if parsed, ok := datetime.Time(bv.String()); ok {
 					return ta.Equal(parsed)
 				}
-			}
-		}
-		if tb, ok := bi.(time.Time); ok && av.Type() == plainStringType {
-			if parsed, ok := datetime.Time(av.String()); ok {
-				return tb.Equal(parsed)
 			}
 		}
 		if da, ok := ai.(numeric.Decimal); ok {
 			if db, ok := bi.(numeric.Decimal); ok {
 				return da.Equal(db)
 			}
+			if isString {
+				parsed, err := numeric.Parse(bv.String())
+				return err == nil && da.Equal(parsed)
+			}
+		}
+		if ba, ok := ai.(big.Int); ok && isString {
+			var parsed big.Int
+			return parsed.UnmarshalText([]byte(bv.String())) == nil && ba.Cmp(&parsed) == 0
 		}
 		if ra, okA := numericRat(ai); okA {
 			if rb, okB := numericRat(bi); okB {
@@ -652,13 +659,9 @@ func equalBoundReflect(av, bv reflect.Value, seen map[seenPair]bool) bool {
 					return aText == bText
 				}
 			}
-		case bv.Type() == plainStringType:
+		case isString:
 			if aText, okA := marshalText(av); okA {
 				return aText == bv.String()
-			}
-		case av.Type() == plainStringType:
-			if bText, okB := marshalText(bv); okB {
-				return av.String() == bText
 			}
 		}
 	}

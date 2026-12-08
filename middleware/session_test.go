@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"go.laravel.com/config"
+	"go.laravel.com/internal/scope"
+	"go.laravel.com/lottery"
 	"go.laravel.com/middleware"
 	"go.laravel.com/routing"
 	"go.laravel.com/session"
@@ -179,13 +181,128 @@ func TestAStoredSessionThatDoesNotDecodeStartsEmpty(t *testing.T) {
 }
 
 func TestAVisitorCannotChooseTheirSessionID(t *testing.T) {
-	store := session.NewMemoryStore(time.Hour)
-	client := serve(t, settings(), carts(middleware.StartSession{Store: store}))
-
-	id := client.WithCookie("laravel_session", "../../etc/passwd").Get("/cart").Cookie("laravel_session").Value
-	if !session.ValidID(id) {
-		t.Errorf("the session's ID is %q", id)
+	stores := map[string]session.Store{
+		"memory": session.NewMemoryStore(time.Hour),
+		"file":   session.NewFileStore(t.TempDir(), time.Hour),
 	}
+
+	for name, store := range stores {
+		t.Run(name, func(t *testing.T) {
+			client := serve(t, settings(), carts(middleware.StartSession{Store: store}))
+
+			invalid := client.WithCookie("laravel_session", "../../etc/passwd").Get("/cart").Cookie("laravel_session").Value
+			if !session.ValidID(invalid) {
+				t.Errorf("the session's ID is %q", invalid)
+			}
+
+			chosen := strings.Repeat("a", 40)
+			res := client.WithCookie("laravel_session", chosen).Get("/cart")
+			got := res.Cookie("laravel_session").Value
+			if !session.ValidID(got) || got == chosen {
+				t.Errorf("the session adopted client-chosen ID %q (got %q)", chosen, got)
+			}
+			if stored, err := store.Read(t.Context(), chosen); stored != nil || err != nil {
+				t.Errorf("the client-chosen ID was persisted in the store: %s (%v)", stored, err)
+			}
+			if stored, err := store.Read(t.Context(), got); stored == nil || err != nil {
+				t.Errorf("the server-generated session %q wasn't stored (%v)", got, err)
+			}
+		})
+	}
+}
+
+func TestADestroyedSessionIDIsNotResurrected(t *testing.T) {
+	stores := map[string]session.Store{
+		"memory": session.NewMemoryStore(time.Hour),
+		"file":   session.NewFileStore(t.TempDir(), time.Hour),
+	}
+
+	for name, store := range stores {
+		t.Run(name, func(t *testing.T) {
+			router := routing.New()
+			carts(middleware.EncryptCookies{}, middleware.StartSession{Store: store})(router)
+			handler, err := router.Handler()
+			if err != nil {
+				t.Fatal(err)
+			}
+			kernel := newKernel(settings(), handler, router.Lookup)
+			browser := func() *webtest.Client { return webtest.New(t, kernel) }
+
+			first := browser().Post("/cart", url.Values{"items": {"3"}})
+			oldCookie := first.Cookie("laravel_session").Value
+			oldID := first.Request.Session().ID()
+
+			regen := browser().WithCookie("laravel_session", oldCookie).Post("/login", nil)
+			if regen.Request.Session().ID() == oldID {
+				t.Fatal("Regenerate kept the old session ID")
+			}
+
+			replayed := browser().WithCookie("laravel_session", oldCookie).Get("/cart").AssertSee("items= ")
+			if replayed.Request.Session().ID() == oldID {
+				t.Errorf("replaying a destroyed session cookie reused ID %q", oldID)
+			}
+			if replayed.Cookie("laravel_session").Value == oldCookie {
+				t.Error("replaying a destroyed session cookie returned the same cookie")
+			}
+			if stored, err := store.Read(t.Context(), oldID); stored != nil || err != nil {
+				t.Errorf("the destroyed session %q was resurrected in the store: %s (%v)", oldID, stored, err)
+			}
+		})
+	}
+}
+
+func TestAnExpiredStoredSessionGetsAFreshID(t *testing.T) {
+	stores := map[string]func(t *testing.T) session.Store{
+		"memory": func(t *testing.T) session.Store { return session.NewMemoryStore(time.Hour) },
+		"file":   func(t *testing.T) session.Store { return session.NewFileStore(t.TempDir(), time.Hour) },
+	}
+
+	for name, makeStore := range stores {
+		t.Run(name, func(t *testing.T) {
+			store := makeStore(t)
+			cfg := settings()
+			cfg.Session.Encrypt = true
+			// Keep the expired entry in the store.
+			cfg.Session.Lottery = lottery.Odds(0, 1)
+
+			client := serve(t, cfg, carts(middleware.EncryptCookies{}, middleware.StartSession{Store: store})).WithoutRedirects()
+
+			first := client.Post("/cart", url.Values{"items": {"3"}}).AssertRedirect("/cart")
+			oldID := first.Request.Session().ID()
+			oldCookie := first.Cookie("laravel_session").Value
+
+			clock := scope.ClockOf(first.Request, "test")
+			clock.StopAt(time.Now().Add(2 * time.Hour))
+
+			expired := client.WithCookie("laravel_session", oldCookie).Get("/cart").AssertSee("items= ")
+			newID := expired.Request.Session().ID()
+			if !session.ValidID(newID) || newID == oldID {
+				t.Errorf("an expired stored session kept ID %q (got %q)", oldID, newID)
+			}
+			if stored, err := store.Read(expired.Request, oldID); stored != nil || err != nil {
+				t.Errorf("the expired session %q was resurrected in the store: %s (%v)", oldID, stored, err)
+			}
+			if stored, err := store.Read(expired.Request, newID); stored == nil || err != nil {
+				t.Errorf("the replacement session %q wasn't stored (%v)", newID, err)
+			}
+		})
+	}
+
+	t.Run("garbage collection still runs on store miss", func(t *testing.T) {
+		recorder := &recordingStore{Store: session.NewMemoryStore(time.Hour)}
+		cfg := settings()
+		cfg.Session.Lottery = lottery.Odds(1, 1)
+
+		client := serve(t, cfg, carts(middleware.StartSession{Store: recorder}))
+		chosen := strings.Repeat("b", 40)
+		got := client.WithCookie("laravel_session", chosen).Get("/cart").Cookie("laravel_session").Value
+		if !session.ValidID(got) || got == chosen {
+			t.Errorf("the session adopted unknown ID %q (got %q)", chosen, got)
+		}
+		if recorder.collected != 1 {
+			t.Errorf("CollectGarbage ran %d times, want 1", recorder.collected)
+		}
+	})
 }
 
 func TestThePreviousURLIsTheLastPageLoaded(t *testing.T) {
@@ -312,7 +429,13 @@ func TestARequestThatOverlapsASignOutDoesntBringTheSessionBack(t *testing.T) {
 			if stored, err := store.Read(t.Context(), id); stored != nil || err != nil {
 				t.Errorf("the signed-out session is stored again: %s (%v)", stored, err)
 			}
-			browser().WithCookie("laravel_session", id).Get("/cart").AssertSee("items= ")
+			after := browser().WithCookie("laravel_session", id).Get("/cart").AssertSee("items= ")
+			if after.Cookie("laravel_session").Value == id {
+				t.Errorf("a follow-up request with the signed-out cookie reused ID %q", id)
+			}
+			if stored, err := store.Read(t.Context(), id); stored != nil || err != nil {
+				t.Errorf("a follow-up request resurrected the signed-out session: %s (%v)", stored, err)
+			}
 		})
 	}
 }
@@ -344,11 +467,21 @@ func TestAStoredSessionRecordsTheClient(t *testing.T) {
 // recordingStore records what each write says about its request.
 type recordingStore struct {
 	session.Store
-	writes []session.Write
+	writes    []session.Write
+	collected int
 }
 
 func (s *recordingStore) Write(ctx context.Context, id string, payload []byte, write session.Write) error {
 	s.writes = append(s.writes, write)
 
 	return s.Store.Write(ctx, id, payload, write)
+}
+
+func (s *recordingStore) CollectGarbage(ctx context.Context) error {
+	s.collected++
+	if collector, ok := s.Store.(session.GarbageCollector); ok {
+		return collector.CollectGarbage(ctx)
+	}
+
+	return nil
 }

@@ -244,12 +244,15 @@ type transaction struct {
 	outside *DB
 	// statements holds the statements that PrepareContext prepares.
 	statements *statements
+	// guarding is set once guard's savepoint is open.
+	guarding *bool
 }
 
 // child returns the transaction or savepoint t, begun from d.
 func (d *DB) child(t transaction) *DB {
 	t.level = newLevel()
 	t.ended = new(atomic.Bool)
+	t.guarding = new(bool)
 	t.statements = new(statements)
 	t.outside = d
 	if d.tx != nil && d.tx.outside != nil {
@@ -344,11 +347,15 @@ func (d *DB) Rollback(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		rollbackSQL := "rollback to savepoint " + d.savepoint()
 		if d.dialect == SQLServer {
-			rollbackSQL = "rollback transaction " + d.savepoint()
+			_, err = d.execHeld(rollbackCtx, release, "rollback transaction "+d.savepoint())
+		} else {
+			_, err = d.execHeld(rollbackCtx, func() {}, "rollback to savepoint "+d.savepoint())
+			if err == nil {
+				_, err = d.execHeld(rollbackCtx, func() {}, "release savepoint "+d.savepoint())
+			}
+			release()
 		}
-		_, err = d.execHeld(rollbackCtx, release, rollbackSQL)
 		d.end()
 		return err
 	}
@@ -397,7 +404,12 @@ func (d *DB) guard(ctx context.Context) {
 	if !d.guarded() {
 		return
 	}
-	if _, err := d.tx.ExecContext(ctx, "savepoint laravel_statement"); err != nil {
+	if !*d.tx.guarding {
+		_, err := d.tx.ExecContext(ctx, "savepoint laravel_statement")
+		*d.tx.guarding = err == nil
+		return
+	}
+	if _, err := d.tx.ExecContext(ctx, "release savepoint laravel_statement; savepoint laravel_statement"); err != nil {
 		_, _ = d.tx.ExecContext(ctx, "rollback to savepoint laravel_statement")
 	}
 }

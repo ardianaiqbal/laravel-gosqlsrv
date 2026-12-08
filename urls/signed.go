@@ -63,15 +63,17 @@ func (g *Generator) TemporarySignedRouteUntil(name string, expires time.Time, pa
 //
 //	link, err := g.TemporarySignedURL("/downloads/report%201.pdf", time.Hour, nil)
 //
-// It returns [crypt.ErrMissingKey] if g.Key is empty, or an error if query
-// contains the reserved "signature" or "expires" keys.
+// Existing query parameters and any fragment in path are preserved, with query
+// merged on top before signing. It returns [crypt.ErrMissingKey] if g.Key is
+// empty, or an error if path is malformed or if path's query or query contains
+// the reserved "signature" or "expires" keys.
 func (g *Generator) TemporarySignedURL(path string, lifetime time.Duration, query url.Values) (string, error) {
 	return g.TemporarySignedURLUntil(path, g.time().Add(lifetime), query)
 }
 
 // TemporarySignedURLUntil builds a signed URL for path and query that expires
-// at expires. See [Generator.TemporarySignedURL] for path escaping and error
-// conditions.
+// at expires. See [Generator.TemporarySignedURL] for path escaping, query and
+// fragment handling, and error conditions.
 func (g *Generator) TemporarySignedURLUntil(path string, expires time.Time, query url.Values) (string, error) {
 	if g.Key == "" {
 		return "", crypt.ErrMissingKey
@@ -79,11 +81,29 @@ func (g *Generator) TemporarySignedURLUntil(path string, expires time.Time, quer
 	if err := reserved(query); err != nil {
 		return "", fmt.Errorf("urls: %w", err)
 	}
+	parsed, err := url.Parse("/" + strings.TrimLeft(path, "/"))
+	if err != nil {
+		return "", fmt.Errorf("urls: %w", err)
+	}
+	existing, err := url.ParseQuery(parsed.RawQuery)
+	if err != nil {
+		return "", fmt.Errorf("urls: %w", err)
+	}
+	if err := reserved(existing); err != nil {
+		return "", fmt.Errorf("urls: %w", err)
+	}
+
 	values := url.Values{}
+	maps.Copy(values, existing)
 	maps.Copy(values, query)
 	values.Set("expires", strconv.FormatInt(expires.Unix(), 10))
 
-	return g.sign(join(g.Root, "/"+strings.TrimLeft(path, "/")) + "?" + values.Encode()), nil
+	signed := g.sign(join(g.Root, parsed.EscapedPath()) + "?" + values.Encode())
+	if fragment := parsed.EscapedFragment(); fragment != "" {
+		signed += "#" + fragment
+	}
+
+	return signed, nil
 }
 
 // signedRoute signs the URL to a named route with params and the signed

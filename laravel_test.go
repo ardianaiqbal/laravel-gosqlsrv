@@ -83,7 +83,7 @@ func TestWebRoutesKeepASessionAndAPIRoutesDoNot(t *testing.T) {
 func TestWebRoutesRejectCrossSiteWritesAndAPIRoutesDoNot(t *testing.T) {
 	client := laraveltest.New(t, laravel.Options{Routes: routes()}).WithHeader("Sec-Fetch-Site", "cross-site")
 
-	client.Post("/name", url.Values{"name": {"Taylor"}}).AssertStatus(419)
+	client.Post("/name", url.Values{"name": {"Taylor"}}).AssertForbidden()
 	client.Post("/api/name", nil).AssertOK().AssertSee("stored")
 }
 
