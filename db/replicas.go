@@ -243,7 +243,7 @@ func isSelect(query string) bool {
 	if len(query) < 6 || !strings.EqualFold(query[:6], "select") {
 		return false
 	}
-	if !containsFoldASCII(query[6:], "for") && !containsFoldASCII(query[6:], "lock") {
+	if !containsFoldASCII(query[6:], "for") && !containsFoldASCII(query[6:], "lock") && !containsFoldASCII(query[6:], "with") {
 		return true
 	}
 
@@ -283,6 +283,6 @@ func containsFoldASCII(s, needle string) bool {
 	return false
 }
 
-// locking matches the lock clauses of PostgreSQL, MySQL, and MariaDB. A
+// locking matches the lock clauses of PostgreSQL, MySQL, MariaDB, and SQL Server. A
 // match inside a string literal sends a read to the writer, which is safe.
-var locking = regexp.MustCompile(`(?i)\bfor\s+(update|share|no\s+key\s+update|key\s+share)\b|\block\s+in\s+share\s+mode\b`)
+var locking = regexp.MustCompile(`(?i)\bfor\s+(update|share|no\s+key\s+update|key\s+share)\b|\block\s+in\s+share\s+mode\b|\bwith\s*\([^)]*\b(?:updlock|holdlock|xlock|tablockx)\b[^)]*\)`)

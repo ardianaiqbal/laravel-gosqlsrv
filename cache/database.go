@@ -93,11 +93,14 @@ func (d *DatabaseStore) CompareAndSwap(ctx context.Context, key string, old, val
 		return true, nil
 	}
 
-	// A MySQL text column compares by its collation, which may ignore case
-	// and accents, and the swap must match the exact bytes.
+	// A MySQL or SQL Server text column compares by its collation, which may
+	// ignore case and accents, and the swap must match the exact bytes.
 	var current any = string(old)
-	if dialect := d.conn.Dialect(); dialect == db.MySQL || dialect == db.MariaDB {
+	switch d.conn.Dialect() {
+	case db.MySQL, db.MariaDB:
 		current = db.Raw("cast(? as binary)", string(old))
+	case db.SQLServer:
+		current = db.Raw("? collate Latin1_General_BIN2", string(old))
 	}
 	live := d.values(ctx).Where("key", "=", key).Where("value", "=", current).Where("expiration", ">", now)
 	swapped, err := live.Update(ctx, update)

@@ -9,13 +9,15 @@ import (
 	"go.laravel.com/db"
 	"go.laravel.com/db/mysql"
 	"go.laravel.com/db/postgres"
+	"go.laravel.com/db/sqlserver"
 )
 
 func TestHoldKeepsTheLockPastTheDefaultIdleTimeout(t *testing.T) {
-	drivers := []db.Driver{postgres.Driver, mysql.Driver}
+	drivers := []db.Driver{postgres.Driver, mysql.Driver, sqlserver.Driver}
 	for _, server := range []struct{ name, url string }{
 		{"postgres", os.Getenv("LARAVEL_TEST_POSTGRES_URL")},
 		{"mysql", os.Getenv("LARAVEL_TEST_MYSQL_URL")},
+		{"sqlserver", os.Getenv("LARAVEL_TEST_SQLSERVER_URL")},
 	} {
 		t.Run(server.name, func(t *testing.T) {
 			if server.url == "" {

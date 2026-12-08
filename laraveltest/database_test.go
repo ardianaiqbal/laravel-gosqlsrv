@@ -27,6 +27,7 @@ import (
 	"go.laravel.com/db/mysql"
 	"go.laravel.com/db/postgres"
 	"go.laravel.com/db/sqlite"
+	"go.laravel.com/db/sqlserver"
 	"go.laravel.com/laraveltest"
 	"go.laravel.com/routing"
 	"go.laravel.com/web"
@@ -53,7 +54,7 @@ var migrations = []db.Migration{
 // transaction that fails when the second name is taken.
 func flights(databaseURL string) laravel.Options {
 	options := laravel.Options{
-		Drivers:    []db.Driver{postgres.Driver, mysql.Driver, sqlite.Driver},
+		Drivers:    []db.Driver{postgres.Driver, mysql.Driver, sqlite.Driver, sqlserver.Driver},
 		Migrations: migrations,
 		Config:     laraveltest.Config(),
 		Routes: laravel.Routes{API: func(route *routing.Router, _ *config.Config) {
@@ -147,6 +148,7 @@ func eachDatabase(t *testing.T, test func(t *testing.T, databaseURL string)) {
 		{"sqlite", "sqlite::memory:"},
 		{"postgres", os.Getenv("LARAVEL_TEST_POSTGRES_URL")},
 		{"mysql", os.Getenv("LARAVEL_TEST_MYSQL_URL")},
+		{"sqlserver", os.Getenv("LARAVEL_TEST_SQLSERVER_URL")},
 	} {
 		t.Run(u.name, func(t *testing.T) {
 			if u.url == "" {
@@ -257,6 +259,7 @@ func servers(t *testing.T, name string, test func(t *testing.T, databaseURL, nam
 	for _, server := range []struct{ name, url string }{
 		{"postgres", os.Getenv("LARAVEL_TEST_POSTGRES_URL")},
 		{"mysql", os.Getenv("LARAVEL_TEST_MYSQL_URL")},
+		{"sqlserver", os.Getenv("LARAVEL_TEST_SQLSERVER_URL")},
 	} {
 		t.Run(server.name, func(t *testing.T) {
 			if server.url == "" {
@@ -267,7 +270,12 @@ func servers(t *testing.T, name string, test func(t *testing.T, databaseURL, nam
 				t.Fatal(err)
 			}
 			name := name + "_" + server.name
-			u.Path = "/" + name
+			if q := u.Query(); q.Has("database") {
+				q.Set("database", name)
+				u.RawQuery = q.Encode()
+			} else {
+				u.Path = "/" + name
+			}
 			dropCopies(t, server.url, name)
 
 			test(t, u.String(), name)
@@ -278,15 +286,19 @@ func servers(t *testing.T, name string, test func(t *testing.T, databaseURL, nam
 // dropCopies drops the copies of the test database beside name, now and
 // when the test ends.
 func dropCopies(t *testing.T, serverURL, name string) {
-	server, err := db.Open(db.Config{URL: serverURL}, postgres.Driver, mysql.Driver)
+	server, err := db.Open(db.Config{URL: serverURL}, postgres.Driver, mysql.Driver, sqlserver.Driver)
 	if err != nil {
 		t.Fatal(err)
 	}
 	drop := func() {
 		for n := 1; n <= 3; n++ {
-			statement := fmt.Sprintf("drop database if exists `%s_test_%d`", name, n)
-			if server.Dialect() == db.Postgres {
-				statement = fmt.Sprintf(`drop database if exists "%s_test_%d" with (force)`, name, n)
+			dbName := fmt.Sprintf("%s_test_%d", name, n)
+			statement := fmt.Sprintf("drop database if exists `%s`", dbName)
+			switch server.Dialect() {
+			case db.Postgres:
+				statement = fmt.Sprintf(`drop database if exists "%s" with (force)`, dbName)
+			case db.SQLServer:
+				statement = fmt.Sprintf("if db_id(N'%s') is not null begin alter database %s set single_user with rollback immediate; drop database %s; end", dbName, server.Dialect().Quote(dbName), server.Dialect().Quote(dbName))
 			}
 			if _, err := server.Exec(context.Background(), statement); err != nil {
 				t.Fatal(err)
@@ -302,9 +314,12 @@ func dropCopies(t *testing.T, serverURL, name string) {
 
 func currentDatabase(t *testing.T, client *laraveltest.Client) string {
 	ctx := client.Context()
-	query := "select current_database()"
-	if db.From(ctx).Dialect() != db.Postgres {
-		query = "select database()"
+	query := "select database()"
+	switch db.From(ctx).Dialect() {
+	case db.Postgres:
+		query = "select current_database()"
+	case db.SQLServer:
+		query = "select db_name()"
 	}
 	name, err := db.From(ctx).SelectOne[string](ctx, query)
 	if err != nil {
@@ -321,10 +336,10 @@ func TestRefreshDatabaseRebuildsACopyOfTheTestDatabase(t *testing.T) {
 		// An earlier run built the copy from a version of the migration
 		// without the status column.
 		copyURL := strings.Replace(databaseURL, name, name+"_test_1", 1)
-		if err := db.CreateDatabase(t.Context(), db.Config{URL: copyURL}, postgres.Driver, mysql.Driver); err != nil {
+		if err := db.CreateDatabase(t.Context(), db.Config{URL: copyURL}, postgres.Driver, mysql.Driver, sqlserver.Driver); err != nil {
 			t.Fatal(err)
 		}
-		stale, err := db.Open(db.Config{URL: copyURL}, postgres.Driver, mysql.Driver)
+		stale, err := db.Open(db.Config{URL: copyURL}, postgres.Driver, mysql.Driver, sqlserver.Driver)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -567,7 +582,7 @@ func TestRefreshDatabaseKeepsTheCopyItsBinaryBuilt(t *testing.T) {
 		// A row committed outside a test's transaction, which a rebuild
 		// would drop.
 		copyURL := strings.Replace(databaseURL, name, name+"_test_1", 1)
-		conn, err := db.Open(db.Config{URL: copyURL}, postgres.Driver, mysql.Driver)
+		conn, err := db.Open(db.Config{URL: copyURL}, postgres.Driver, mysql.Driver, sqlserver.Driver)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -717,6 +732,8 @@ func dumped(databaseURL string) laravel.Options {
 		id = "bigserial primary key"
 	case "mysql":
 		id = "bigint auto_increment primary key"
+	case "sqlserver", "mssql":
+		id = "bigint identity(1,1) primary key"
 	}
 	// The default connection has no DB_CONNECTION name, so it's default.
 	options.Schema = fstest.MapFS{"default-schema.sql": dump(id)}
@@ -736,10 +753,10 @@ func TestRefreshDatabaseLoadsTheSchemaDumpThenMigrates(t *testing.T) {
 		// This binary built the copy before the application had a dump, so
 		// the dump makes it stale.
 		copyURL := strings.Replace(databaseURL, name, name+"_test_1", 1)
-		if err := db.CreateDatabase(t.Context(), db.Config{URL: copyURL}, postgres.Driver, mysql.Driver); err != nil {
+		if err := db.CreateDatabase(t.Context(), db.Config{URL: copyURL}, postgres.Driver, mysql.Driver, sqlserver.Driver); err != nil {
 			t.Fatal(err)
 		}
-		stale, err := db.Open(db.Config{URL: copyURL}, postgres.Driver, mysql.Driver)
+		stale, err := db.Open(db.Config{URL: copyURL}, postgres.Driver, mysql.Driver, sqlserver.Driver)
 		if err != nil {
 			t.Fatal(err)
 		}

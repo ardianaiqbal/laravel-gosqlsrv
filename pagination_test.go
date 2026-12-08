@@ -55,6 +55,8 @@ func TestPaginatorsRespondInLaravelsJSONShape(t *testing.T) {
 			id = "bigserial primary key"
 		case db.MySQL, db.MariaDB:
 			id = "bigint unsigned auto_increment primary key"
+		case db.SQLServer:
+			id = "bigint identity(1,1) primary key"
 		}
 		for _, statement := range []string{
 			"drop table if exists apptest_posts",

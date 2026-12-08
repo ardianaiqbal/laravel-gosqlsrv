@@ -137,6 +137,9 @@ func TestExportedSpansHoldNoPlantedValues(t *testing.T) {
 			failing = cast
 		case db.MySQL:
 			failing = "insert into apptest_leaks (n) values (?)"
+		case db.SQLServer:
+			cast = "select cast(? as int)"
+			failing = "insert into apptest_leaks (n) values (?)"
 		default:
 			failing = "insert into apptest_leaks (missing) values (?)"
 		}
@@ -178,7 +181,7 @@ func TestExportedSpansHoldNoPlantedValues(t *testing.T) {
 				return web.NoContent()
 			})
 			route.Get("/sql", func(r *web.Request) *web.Response {
-				if _, err := db.Select[struct{ N int }](r, "select 1 as n from apptest_leaks where n <> "+placeholder, markerBound); err != nil && conn.Dialect() != db.Postgres {
+				if _, err := db.Select[struct{ N int }](r, "select 1 as n from apptest_leaks where n <> "+placeholder, markerBound); err != nil && conn.Dialect() != db.Postgres && conn.Dialect() != db.SQLServer {
 					return web.Fail(err)
 				}
 				if _, err := db.Select[struct{ V string }](r, "select '"+markerLiteral+"' as v"); err != nil {
@@ -445,6 +448,15 @@ var conformance = []conformanceRow{
 		span:  "SELECT apptest_missing", kind: trace.SpanKindClient,
 		attrs:  map[string]string{"db.system.name": "mysql", "db.response.status_code": "1146"},
 		failed: true, errorType: "1146", description: "database error 1146",
+	},
+	{
+		name:  "a failed query on SQL Server",
+		needs: "LARAVEL_TEST_SQLSERVER_URL",
+		setup: onDatabase("$LARAVEL_TEST_SQLSERVER_URL", failingQuery),
+		run:   getting("/query"),
+		span:  "SELECT apptest_missing", kind: trace.SpanKindClient,
+		attrs:  map[string]string{"db.system.name": "microsoft.sql_server", "db.response.status_code": "208"},
+		failed: true, errorType: "208", description: "database error 208",
 	},
 	{
 		name:  "a server span for an app error wrapping a failed query",

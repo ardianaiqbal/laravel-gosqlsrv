@@ -198,7 +198,11 @@ func (d *DB) Begin(ctx context.Context) (*DB, error) {
 			release()
 			return nil, err
 		}
-		if _, err := savepoint.execHeld(ctx, hold, "savepoint "+savepoint.savepoint()); err != nil {
+		savepointSQL := "savepoint " + savepoint.savepoint()
+		if d.dialect == SQLServer {
+			savepointSQL = "save transaction " + savepoint.savepoint()
+		}
+		if _, err := savepoint.execHeld(ctx, hold, savepointSQL); err != nil {
 			release()
 			return nil, err
 		}
@@ -294,9 +298,16 @@ func (d *DB) Commit(ctx context.Context) error {
 		return err
 	}
 	if d.tx.depth > 1 {
-		_, err = d.execHeld(ctx, release, "release savepoint "+d.savepoint())
-		if err != nil {
-			return errors.Join(err, d.Rollback(ctx))
+		if d.dialect == SQLServer {
+			release()
+			if err = ctx.Err(); err != nil {
+				return errors.Join(err, d.Rollback(ctx))
+			}
+		} else {
+			_, err = d.execHeld(ctx, release, "release savepoint "+d.savepoint())
+			if err != nil {
+				return errors.Join(err, d.Rollback(ctx))
+			}
 		}
 	} else {
 		d.guard(ctx)
@@ -336,11 +347,15 @@ func (d *DB) Rollback(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		_, err = d.execHeld(rollbackCtx, func() {}, "rollback to savepoint "+d.savepoint())
-		if err == nil {
-			_, err = d.execHeld(rollbackCtx, func() {}, "release savepoint "+d.savepoint())
+		if d.dialect == SQLServer {
+			_, err = d.execHeld(rollbackCtx, release, "rollback transaction "+d.savepoint())
+		} else {
+			_, err = d.execHeld(rollbackCtx, func() {}, "rollback to savepoint "+d.savepoint())
+			if err == nil {
+				_, err = d.execHeld(rollbackCtx, func() {}, "release savepoint "+d.savepoint())
+			}
+			release()
 		}
-		release()
 		d.end()
 		return err
 	}
@@ -350,7 +365,7 @@ func (d *DB) Rollback(ctx context.Context) error {
 	d.end()
 	// A transaction whose context ended has already rolled back.
 	start := time.Now()
-	if err := d.tx.Rollback(); !errors.Is(err, sql.ErrTxDone) {
+	if err := d.tx.Rollback(); !errors.Is(err, sql.ErrTxDone) && !(d.dialect == SQLServer && d.driver.Code(err) == "3903") {
 		return d.finish(ctx, "rollback", start, err)
 	}
 

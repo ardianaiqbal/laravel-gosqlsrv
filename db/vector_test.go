@@ -11,7 +11,7 @@ import (
 func TestVectorSearchesFindTheNearestRowsByDirection(t *testing.T) {
 	eachDatabase(t, func(t *testing.T, conn *db.DB) {
 		ctx := conn.Context(t.Context())
-		if d := conn.Dialect(); d == db.SQLite || d == db.MySQL {
+		if d := conn.Dialect(); d == db.SQLite || d == db.MySQL || d == db.SQLServer {
 			if err := conn.Schema().EnsureVectorExtension(ctx); err == nil || !strings.Contains(err.Error(), "not "+d.String()) {
 				t.Errorf("EnsureVectorExtension returned %v, want an error naming %s", err, d)
 			}

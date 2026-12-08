@@ -180,7 +180,7 @@ func unique(columns []selected) []selected {
 // twice, which a join's tables often do, as with id. A wildcard of a
 // subquery stays as it is, since its columns aren't known.
 func (q *Query) expandWildcards(ctx context.Context, conn *DB) error {
-	if conn.dialect != MySQL && conn.dialect != MariaDB || len(q.joined) == 0 {
+	if conn.dialect != MySQL && conn.dialect != MariaDB && conn.dialect != SQLServer || len(q.joined) == 0 {
 		return nil
 	}
 

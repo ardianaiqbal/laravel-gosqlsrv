@@ -95,6 +95,8 @@ func (d Dialect) jsonText(p jsonPath) string {
 		return d.Quote(p.column) + arrows(p.steps, true)
 	case d == SQLite:
 		return "json_extract(" + d.Quote(p.column) + ", " + pathLiteral(p.steps) + ")"
+	case d == SQLServer:
+		return "json_value(" + d.Quote(p.column) + ", " + pathLiteral(p.steps) + ")"
 	}
 
 	// json_unquote reads a JSON null as the text null, where PostgreSQL's ->>
@@ -191,6 +193,31 @@ func (d Dialect) compared(column string, values ...any) (string, func(any) any, 
 			}
 			return value
 		}, nil
+	case SQLServer:
+		hasNumber := false
+		hasOther := false
+		for _, value := range values {
+			if value == nil {
+				continue
+			}
+			switch reflect.ValueOf(value).Kind() {
+			case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+				reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64,
+				reflect.Float32, reflect.Float64:
+				hasNumber = true
+			default:
+				hasOther = true
+			}
+		}
+		if hasNumber && !hasOther {
+			return "try_cast(" + d.jsonText(path) + " as float)", same, nil
+		}
+		return d.jsonText(path), func(value any) any {
+			if b, ok := value.(bool); ok {
+				return strconv.FormatBool(b)
+			}
+			return value
+		}, nil
 	}
 
 	return d.jsonText(path), same, nil
@@ -256,6 +283,43 @@ func (q *Query) jsonContains(column string, value any, negated bool) *Query {
 				document = "json_extract(" + d.document(path) + ")"
 			}
 			return Expr{SQL: not + "coalesce(json_contains(" + document + ", ?), 0)", Args: []any{string(encoded)}}, nil
+		case SQLServer:
+			elements, ok := decoded.([]any)
+			if !ok {
+				elements = []any{decoded}
+			}
+			doc := d.document(path)
+			parentExpr := d.Quote(path.column)
+			if len(path.steps) > 0 {
+				parentExpr = "json_query(" + doc + ")"
+			}
+			var conditions []string
+			var args []any
+			for _, element := range elements {
+				switch e := element.(type) {
+				case map[string]any:
+					return Expr{}, fmt.Errorf("db: SQL Server can't check that a JSON document at %s contains an object: compare its keys with Where instead", column)
+				case nil:
+					conditions = append(conditions, "exists (select 1 from openjson("+doc+") where [type] = 0)")
+				case bool:
+					conditions = append(conditions, "exists (select 1 from openjson("+doc+") where [type] = 3 and [value] = ?)")
+					args = append(args, strconv.FormatBool(e))
+				case float64:
+					conditions = append(conditions, "exists (select 1 from openjson("+doc+") where [type] = 2 and try_cast([value] as float) = ?)")
+					args = append(args, e)
+				case []any:
+					encodedElem, _ := json.Marshal(e)
+					conditions = append(conditions, "exists (select 1 from openjson("+doc+") where [type] = 4 and [value] = ?)")
+					args = append(args, string(encodedElem))
+				default:
+					conditions = append(conditions, "exists (select 1 from openjson("+doc+") where [type] = 1 and [value] = ?)")
+					args = append(args, e)
+				}
+			}
+			if len(conditions) == 0 {
+				conditions = []string{"coalesce(left(ltrim(" + parentExpr + "), 1), '') = '['"}
+			}
+			return Expr{SQL: not + "(" + strings.Join(conditions, " and ") + ")", Args: args}, nil
 		}
 
 		// SQLite has no containment, so an array needs each of its elements.
@@ -336,6 +400,24 @@ func (q *Query) jsonContainsKey(column string, negated bool) *Query {
 			return Expr{SQL: not + "(case when jsonb_typeof(" + parent + ") = 'object' then jsonb_exists(" + parent + ", '" + last.key + "') else false end)"}, nil
 		case MySQL, MariaDB:
 			return Expr{SQL: not + "coalesce(json_contains_path(" + d.Quote(path.column) + ", 'one', " + pathLiteral(path.steps) + "), 0)"}, nil
+		case SQLServer:
+			last := path.steps[len(path.steps)-1]
+			parent := jsonPath{column: path.column, steps: path.steps[:len(path.steps)-1]}
+			parentDoc := d.document(parent)
+			parentExpr := d.Quote(parent.column)
+			if len(parent.steps) > 0 {
+				parentExpr = "json_query(" + parentDoc + ")"
+			}
+			if last.key == "" {
+				return Expr{
+					SQL:  not + "exists (select 1 from openjson(" + parentDoc + ") where [key] = ? and left(ltrim(" + parentExpr + "), 1) = '[')",
+					Args: []any{strconv.Itoa(last.index)},
+				}, nil
+			}
+			return Expr{
+				SQL:  not + "exists (select 1 from openjson(" + parentDoc + ") where [key] = ? and left(ltrim(" + parentExpr + "), 1) = '{')",
+				Args: []any{last.key},
+			}, nil
 		}
 
 		return Expr{SQL: not + "(json_type(" + d.document(path) + ") is not null)"}, nil
@@ -358,6 +440,17 @@ func (q *Query) WhereJSONLength(column, operator string, length int) *Query {
 
 	return q.add("and", func(conn *DB) (Expr, error) {
 		d := conn.dialect
+		if d == SQLServer {
+			doc := d.document(path)
+			target := d.Quote(path.column)
+			if len(path.steps) > 0 {
+				target = "json_query(" + doc + ")"
+			}
+			return Expr{
+				SQL:  "(case when " + target + " is not null then (select count(*) from openjson(" + doc + ")) end) " + op + " ?",
+				Args: []any{length},
+			}, nil
+		}
 		function := "json_length"
 		switch d {
 		case Postgres:
@@ -395,6 +488,17 @@ func (d Dialect) jsonAssignment(column string, writes []jsonWrite) (string, []an
 				return "", nil, err
 			}
 			sb.WriteString(value + ")")
+			args = append(args, more...)
+		}
+	case SQLServer:
+		sb.WriteString(strings.Repeat("json_modify(", len(writes)) + d.Quote(column))
+		for _, w := range writes {
+			sb.WriteString(", " + pathLiteral(w.steps) + ", ")
+			val, more, err := sqlServerJSONValue(w.value)
+			if err != nil {
+				return "", nil, err
+			}
+			sb.WriteString(val + ")")
 			args = append(args, more...)
 		}
 	default:
@@ -437,4 +541,35 @@ func jsonValue(value any, placeholder, before, after string) (string, []any, err
 	}
 
 	return placeholder, []any{string(encoded)}, nil
+}
+
+func sqlServerJSONValue(value any) (string, []any, error) {
+	if expr, ok := value.(Expr); ok {
+		return expr.SQL, expr.Args, expr.err
+	}
+	if value == nil {
+		return "cast(null as nvarchar(max))", nil, nil
+	}
+	rv := reflect.ValueOf(value)
+	if rv.Kind() == reflect.Pointer {
+		if rv.IsNil() {
+			return "cast(null as nvarchar(max))", nil, nil
+		}
+		rv = rv.Elem()
+	}
+	switch rv.Kind() {
+	case reflect.Bool:
+		if rv.Bool() {
+			return "cast(1 as bit)", nil, nil
+		}
+		return "cast(0 as bit)", nil, nil
+	case reflect.Slice, reflect.Array, reflect.Map, reflect.Struct:
+		encoded, err := json.Marshal(rv.Interface())
+		if err != nil {
+			return "", nil, fmt.Errorf("db: a value written into a JSON column can't be JSON: %w", err)
+		}
+		return "json_query(?)", []any{string(encoded)}, nil
+	default:
+		return "?", []any{rv.Interface()}, nil
+	}
 }

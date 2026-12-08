@@ -24,6 +24,7 @@ import (
 	"go.laravel.com/db/mysql"
 	"go.laravel.com/db/postgres"
 	"go.laravel.com/db/sqlite"
+	"go.laravel.com/db/sqlserver"
 	"go.laravel.com/internal/scope"
 	"go.laravel.com/laraveltest"
 	"go.laravel.com/redis"
@@ -49,6 +50,7 @@ func each(t *testing.T, test func(t *testing.T, c *cache.Cache, expire func())) 
 		{"sqlite", "sqlite::memory:"},
 		{"postgres", os.Getenv("LARAVEL_TEST_POSTGRES_URL")},
 		{"mysql", os.Getenv("LARAVEL_TEST_MYSQL_URL")},
+		{"sqlserver", os.Getenv("LARAVEL_TEST_SQLSERVER_URL")},
 	} {
 		t.Run(u.name, func(t *testing.T) {
 			if u.url == "" {
@@ -105,7 +107,7 @@ func redisClient(t *testing.T, url string, db int) *goredis.Client {
 func open(t *testing.T, url string) *db.DB {
 	t.Helper()
 
-	conn, err := db.Open(db.Config{URL: url}, postgres.Driver, mysql.Driver, sqlite.Driver)
+	conn, err := db.Open(db.Config{URL: url}, postgres.Driver, mysql.Driver, sqlite.Driver, sqlserver.Driver)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -117,6 +119,8 @@ func open(t *testing.T, url string) *db.DB {
 		datetime = "timestamp(6)"
 	case db.MySQL, db.MariaDB:
 		value, datetime = "mediumtext", "datetime(6)"
+	case db.SQLServer:
+		value, datetime = "nvarchar(max)", "datetime2(6)"
 	}
 	for _, statement := range []string{
 		"drop table if exists cachetest_cache",
@@ -538,6 +542,7 @@ func TestDatabaseCacheWritesJoinTheCallersTransaction(t *testing.T) {
 		{"sqlite", "sqlite:" + t.TempDir() + "/database.sqlite"},
 		{"postgres", os.Getenv("LARAVEL_TEST_POSTGRES_URL")},
 		{"mysql", os.Getenv("LARAVEL_TEST_MYSQL_URL")},
+		{"sqlserver", os.Getenv("LARAVEL_TEST_SQLSERVER_URL")},
 	} {
 		t.Run(u.name, func(t *testing.T) {
 			if u.url == "" {
@@ -578,6 +583,7 @@ func TestDatabaseLocksStayOutsideTheCallersTransaction(t *testing.T) {
 	for _, u := range []struct{ name, url string }{
 		{"postgres", os.Getenv("LARAVEL_TEST_POSTGRES_URL")},
 		{"mysql", os.Getenv("LARAVEL_TEST_MYSQL_URL")},
+		{"sqlserver", os.Getenv("LARAVEL_TEST_SQLSERVER_URL")},
 	} {
 		t.Run(u.name, func(t *testing.T) {
 			if u.url == "" {

@@ -113,8 +113,11 @@ func (s *SchemaBuilder) run(ctx context.Context, statements []string) error {
 // posts_user_id_foreign.
 func (s *SchemaBuilder) Rename(ctx context.Context, from, to string) error {
 	statement := "alter table " + s.db.quote(from) + " rename to " + s.db.quote(to)
-	if s.db.dialect == MySQL || s.db.dialect == MariaDB {
+	switch s.db.dialect {
+	case MySQL, MariaDB:
 		statement = "rename table " + s.db.quote(from) + " to " + s.db.quote(to)
+	case SQLServer:
+		statement = "exec sp_rename " + sqlServerLiteral(from) + ", " + sqlServerLiteral(to)
 	}
 
 	return s.run(ctx, []string{statement})
@@ -135,9 +138,10 @@ func (s *SchemaBuilder) DropIfExists(ctx context.Context, table string) error {
 // HasTable reports whether the named table exists in the database.
 func (s *SchemaBuilder) HasTable(ctx context.Context, table string) (bool, error) {
 	query := map[Dialect]string{
-		Postgres: "select count(*) from information_schema.tables where table_schema = current_schema() and table_name = ? and table_type = 'BASE TABLE'",
-		MySQL:    "select count(*) from information_schema.tables where table_schema = database() and table_name = ? and table_type = 'BASE TABLE'",
-		SQLite:   "select count(*) from sqlite_master where type = 'table' and name = ?",
+		Postgres:  "select count(*) from information_schema.tables where table_schema = current_schema() and table_name = ? and table_type = 'BASE TABLE'",
+		MySQL:     "select count(*) from information_schema.tables where table_schema = database() and table_name = ? and table_type = 'BASE TABLE'",
+		SQLite:    "select count(*) from sqlite_master where type = 'table' and name = ?",
+		SQLServer: "select count(*) from information_schema.tables where table_schema = schema_name() and table_name = ? and table_type = 'BASE TABLE'",
 	}[s.dialect()]
 
 	return s.exists(ctx, query, table)
@@ -146,9 +150,10 @@ func (s *SchemaBuilder) HasTable(ctx context.Context, table string) (bool, error
 // HasColumn reports whether the named table has the given column.
 func (s *SchemaBuilder) HasColumn(ctx context.Context, table, column string) (bool, error) {
 	query := map[Dialect]string{
-		Postgres: "select count(*) from information_schema.columns where table_schema = current_schema() and table_name = ? and column_name = ?",
-		MySQL:    "select count(*) from information_schema.columns where table_schema = database() and table_name = ? and column_name = ?",
-		SQLite:   "select count(*) from pragma_table_xinfo(?) where name = ?",
+		Postgres:  "select count(*) from information_schema.columns where table_schema = current_schema() and table_name = ? and column_name = ?",
+		MySQL:     "select count(*) from information_schema.columns where table_schema = database() and table_name = ? and column_name = ?",
+		SQLite:    "select count(*) from pragma_table_xinfo(?) where name = ?",
+		SQLServer: "select count(*) from information_schema.columns where table_schema = schema_name() and table_name = ? and column_name = ?",
 	}[s.dialect()]
 
 	return s.exists(ctx, query, table, column)
@@ -254,6 +259,30 @@ func (s *SchemaBuilder) withoutForeignKeys(ctx context.Context, fn func(tx *DB) 
 			_, err := tx.ExecContext(ctx, "set constraints all immediate")
 			return err
 		})
+	case SQLServer:
+		return s.db.transaction(ctx, func(tx *DB) error {
+			type sqlTable struct {
+				Schema string
+				Name   string
+			}
+			tables, err := tx.Select[sqlTable](ctx, "select schema_name(schema_id) as [schema], name from sys.tables where schema_id = schema_id()")
+			if err != nil {
+				return err
+			}
+			for _, t := range tables {
+				if _, err := tx.ExecContext(ctx, "alter table "+SQLServer.quotePart(t.Schema)+"."+SQLServer.quotePart(t.Name)+" nocheck constraint all"); err != nil {
+					return err
+				}
+			}
+			defer func() {
+				noCancel := context.WithoutCancel(ctx)
+				for _, t := range tables {
+					_, _ = tx.ExecContext(noCancel, "alter table "+SQLServer.quotePart(t.Schema)+"."+SQLServer.quotePart(t.Name)+" with check check constraint all")
+				}
+			}()
+
+			return fn(tx)
+		})
 	}
 
 	// The setting is per connection, so it changes on the transaction's.
@@ -358,6 +387,40 @@ func (s *SchemaBuilder) DropAllTables(ctx context.Context) error {
 		return s.withoutForeignKeys(ctx, func(tx *DB) error {
 			return tx.Schema().run(ctx, statements)
 		})
+	case SQLServer:
+		type sqlFK struct {
+			Schema string
+			Table  string
+			Name   string
+		}
+		fks, err := s.db.Select[sqlFK](ctx, "select schema_name(t.schema_id) as [schema], t.name as [table], fk.name as [name] from sys.foreign_keys fk join sys.tables t on t.object_id = fk.parent_object_id where t.schema_id = schema_id()")
+		if err != nil {
+			return err
+		}
+		type sqlObj struct {
+			Schema string
+			Name   string
+		}
+		views, err := s.db.Select[sqlObj](ctx, "select schema_name(schema_id) as [schema], name from sys.views where schema_id = schema_id()")
+		if err != nil {
+			return err
+		}
+		tables, err := s.db.Select[sqlObj](ctx, "select schema_name(schema_id) as [schema], name from sys.tables where schema_id = schema_id()")
+		if err != nil {
+			return err
+		}
+		var statements []string
+		for _, fk := range fks {
+			statements = append(statements, "alter table "+SQLServer.quotePart(fk.Schema)+"."+SQLServer.quotePart(fk.Table)+" drop constraint "+SQLServer.quotePart(fk.Name))
+		}
+		for _, v := range views {
+			statements = append(statements, "drop view if exists "+SQLServer.quotePart(v.Schema)+"."+SQLServer.quotePart(v.Name))
+		}
+		for _, t := range tables {
+			statements = append(statements, "drop table if exists "+SQLServer.quotePart(t.Schema)+"."+SQLServer.quotePart(t.Name))
+		}
+
+		return s.run(ctx, statements)
 	}
 
 	return s.db.sqliteWithoutForeignKeys(ctx, false, func(tx *DB) error {

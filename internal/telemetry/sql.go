@@ -57,6 +57,13 @@ func SanitizeSQL(query string, doubleQuoted bool) (string, bool) {
 			}
 			out.WriteString(query[i : i+1+end+1])
 			i += 1 + end + 1
+		case c == '[':
+			end, ok := bracketed(query, i)
+			if !ok {
+				return "", false
+			}
+			out.WriteString(query[i:end])
+			i = end
 		case c == '$' && i+1 < len(query) && !isDigit(query[i+1]) && !identifierBefore(query, i):
 			end, ok := dollarQuoted(query, i)
 			if !ok {
@@ -89,6 +96,21 @@ func SanitizeSQL(query string, doubleQuoted bool) (string, bool) {
 	}
 
 	return out.String(), true
+}
+
+// bracketed returns the end of a SQL Server [identifier], where ]] escapes ].
+func bracketed(query string, start int) (int, bool) {
+	for i := start + 1; i < len(query); i++ {
+		if query[i] == ']' {
+			if i+1 < len(query) && query[i+1] == ']' {
+				i++
+				continue
+			}
+			return i + 1, true
+		}
+	}
+
+	return 0, false
 }
 
 // quoted returns the end of the string that starts with quote at start. A

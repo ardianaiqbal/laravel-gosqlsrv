@@ -341,7 +341,7 @@ func (j tracedJob) Handle(ctx context.Context) error {
 }
 
 func TestAJobContinuesTheTraceThatDispatchedIt(t *testing.T) {
-	systems := map[string]string{"sqlite": "sqlite", "postgres": "postgresql", "mysql": "mysql"}
+	systems := map[string]string{"sqlite": "sqlite", "postgres": "postgresql", "mysql": "mysql", "sqlserver": "microsoft.sql_server"}
 	eachDatabase(t, func(t *testing.T, cfg *config.Config, conn *db.DB) {
 		useQueueTables(t, cfg, conn)
 		options := queueOptions(cfg)

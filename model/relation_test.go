@@ -176,13 +176,17 @@ func related(t *testing.T, conn *db.DB) blog {
 	ctx := conn.Context(t.Context())
 
 	id, timestamp := dialectColumns(conn)
+	boolCol, falseLit := "boolean", "false"
+	if conn.Dialect() == db.SQLServer {
+		boolCol, falseLit = "bit", "0"
+	}
 	tables := map[string]string{
 		"modeltest_users":    "id " + id + ", name varchar(255) not null, email varchar(255) not null",
 		"modeltest_profiles": "id " + id + ", user_id bigint not null, bio varchar(255) not null",
 		"modeltest_articles": "id " + id + ", user_id bigint not null, editor_id bigint null, author_email varchar(255) not null, title varchar(255) not null, votes integer not null",
-		"modeltest_comments": "id " + id + ", article_id bigint not null, user_id bigint not null, body varchar(255) not null, approved boolean not null",
+		"modeltest_comments": "id " + id + ", article_id bigint not null, user_id bigint not null, body varchar(255) not null, approved " + boolCol + " not null",
 		"modeltest_tags":     "id " + id + ", name varchar(255) not null",
-		"article_tag":        "article_id bigint not null, tag_id bigint not null, pinned boolean not null default false, note varchar(255) null, created_at " + timestamp + " null, updated_at " + timestamp + " null, unique (article_id, tag_id)",
+		"article_tag":        "article_id bigint not null, tag_id bigint not null, pinned " + boolCol + " not null default " + falseLit + ", note varchar(255) null, created_at " + timestamp + " null, updated_at " + timestamp + " null, unique (article_id, tag_id)",
 		"modeltest_labels":   "post_id bigint not null, label_id bigint not null",
 	}
 	for _, table := range slices.Sorted(maps.Keys(tables)) {
@@ -869,10 +873,31 @@ func TestOfManyUsesGroupedMaxMinJoinAndHandlesUUIDAndSelfReferences(t *testing.T
 			_ = conn.Schema().DropIfExists(context.Background(), "modeltest_uuid_releases")
 			_ = conn.Schema().DropIfExists(context.Background(), "modeltest_uuid_owners")
 		})
-		for _, id := range []int64{1, 2, 3} {
-			if err := db.Table("modeltest_uuid_owners").On(conn).Insert(ctx, db.Values{"id": id}); err != nil {
+		insertOwners := func(ids ...int64) error {
+			for _, id := range ids {
+				if err := db.Table("modeltest_uuid_owners").On(conn).Insert(ctx, db.Values{"id": id}); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+		if conn.Dialect() == db.SQLServer {
+			if err := db.Transaction(ctx, func(ctx context.Context) error {
+				if _, err := db.From(ctx).Exec(ctx, "set identity_insert [modeltest_uuid_owners] on"); err != nil {
+					return err
+				}
+				for _, id := range []int64{1, 2, 3} {
+					if err := db.Table("modeltest_uuid_owners").Insert(ctx, db.Values{"id": id}); err != nil {
+						return err
+					}
+				}
+				_, err := db.From(ctx).Exec(ctx, "set identity_insert [modeltest_uuid_owners] off")
+				return err
+			}); err != nil {
 				t.Fatal(err)
 			}
+		} else if err := insertOwners(1, 2, 3); err != nil {
+			t.Fatal(err)
 		}
 		u1 := uuid.MustParse("00000000-0000-0000-0000-000000000001")
 		u2 := uuid.MustParse("00000000-0000-0000-0000-000000000002")
@@ -2566,7 +2591,11 @@ func TestRelationsKeepWorkingAfterAColumnIsAdded(t *testing.T) {
 		runChecks("before")
 
 		for _, table := range []string{"modeltest_users", "modeltest_articles", "modeltest_tags", "article_tag"} {
-			if _, err := conn.Exec(ctx, "alter table "+table+" add column extra_note varchar(255) null"); err != nil {
+			stmt := "alter table " + table + " add column extra_note varchar(255) null"
+			if conn.Dialect() == db.SQLServer {
+				stmt = "alter table " + table + " add extra_note varchar(255) null"
+			}
+			if _, err := conn.Exec(ctx, stmt); err != nil {
 				t.Fatalf("alter table %s: %v", table, err)
 			}
 		}
@@ -2788,7 +2817,20 @@ func TestRelationshipAggregateQueryShapes(t *testing.T) {
 			t.Errorf("LoadExists/LoadMax on unpersisted owner = (%v, %q), want (true, Guest)", ghost.HasArticles, ghost.ArticlesMaxTitle)
 		}
 		// Restore Abigail for the remaining assertions.
-		if err := db.Table("modeltest_users").Insert(ctx, db.Values{"id": b.abigail.ID, "name": b.abigail.Name, "email": b.abigail.Email}); err != nil {
+		if conn.Dialect() == db.SQLServer {
+			if err := db.Transaction(ctx, func(ctx context.Context) error {
+				if _, err := db.From(ctx).Exec(ctx, "set identity_insert [modeltest_users] on"); err != nil {
+					return err
+				}
+				if err := db.Table("modeltest_users").Insert(ctx, db.Values{"id": b.abigail.ID, "name": b.abigail.Name, "email": b.abigail.Email}); err != nil {
+					return err
+				}
+				_, err := db.From(ctx).Exec(ctx, "set identity_insert [modeltest_users] off")
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
+		} else if err := db.Table("modeltest_users").Insert(ctx, db.Values{"id": b.abigail.ID, "name": b.abigail.Name, "email": b.abigail.Email}); err != nil {
 			t.Fatal(err)
 		}
 
@@ -2801,7 +2843,20 @@ func TestRelationshipAggregateQueryShapes(t *testing.T) {
 				t.Fatalf("%s: %v", stmt, err)
 			}
 		}
-		if err := db.Table("modeltest_alias_parents").Insert(ctx, db.Values{"id": b.taylor.ID, "laravel_aggregate_0": "tenant-a"}); err != nil {
+		if conn.Dialect() == db.SQLServer {
+			if err := db.Transaction(ctx, func(ctx context.Context) error {
+				if _, err := db.From(ctx).Exec(ctx, "set identity_insert [modeltest_alias_parents] on"); err != nil {
+					return err
+				}
+				if err := db.Table("modeltest_alias_parents").Insert(ctx, db.Values{"id": b.taylor.ID, "laravel_aggregate_0": "tenant-a"}); err != nil {
+					return err
+				}
+				_, err := db.From(ctx).Exec(ctx, "set identity_insert [modeltest_alias_parents] off")
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
+		} else if err := db.Table("modeltest_alias_parents").Insert(ctx, db.Values{"id": b.taylor.ID, "laravel_aggregate_0": "tenant-a"}); err != nil {
 			t.Fatal(err)
 		}
 		aliased, err := model.Query[AliasParent]().WithExists("articles").First(ctx)

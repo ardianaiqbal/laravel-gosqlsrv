@@ -428,8 +428,11 @@ func isWordContinue(c byte) bool {
 
 // system returns the database's name in OpenTelemetry's db.system.name.
 func (d Dialect) system() string {
-	if d == Postgres {
+	switch d {
+	case Postgres:
 		return "postgresql"
+	case SQLServer:
+		return "microsoft.sql_server"
 	}
 
 	return d.String()

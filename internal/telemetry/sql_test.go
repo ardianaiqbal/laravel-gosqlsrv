@@ -17,6 +17,7 @@ func TestSanitizeSQL(t *testing.T) {
 		{`select "secret" from t -- don't 'leak'` + "\nwhere x = 'y' /* it's */", false, `select "secret" from t -- don't 'leak'` + "\nwhere x = ? /* it's */", true},
 		{`select 'unterminated`, false, "", false},
 		{`update posts set votes = votes + 1 where id = 7`, false, `update posts set votes = votes + ? where id = ?`, true},
+		{`select [col 1], [a]]b] from [dbo].[orders] where [id] = @p1 and [name] = N'alice'`, false, `select [col 1], [a]]b] from [dbo].[orders] where [id] = @p1 and [name] = ?`, true},
 	}
 	for _, c := range cases {
 		got, ok := SanitizeSQL(c.query, c.doubleQuoted)

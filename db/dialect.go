@@ -6,11 +6,11 @@ import (
 )
 
 // rebind rewrites ? placeholders for the dialect: PostgreSQL numbers them
-// $1, $2, and so on. On every dialect, ?? is a literal question mark, such
-// as PostgreSQL's jsonb ? operator. Question marks inside quotes are left
-// alone.
+// $1, $2, and so on, and SQL Server numbers them @p1, @p2, and so on. On every
+// dialect, ?? is a literal question mark, such as PostgreSQL's jsonb ?
+// operator. Question marks inside quotes are left alone.
 func (d *DB) rebind(query string) string {
-	if d.dialect != Postgres {
+	if d.dialect != Postgres && d.dialect != SQLServer {
 		if !strings.Contains(query, "??") {
 			return query
 		}
@@ -26,12 +26,24 @@ func (d *DB) rebind(query string) string {
 	for i := 0; i < len(query); i++ {
 		c := query[i]
 		switch {
+		case quote == '[':
+			if c == ']' {
+				if i+1 < len(query) && query[i+1] == ']' {
+					out.WriteByte(c)
+					out.WriteByte(']')
+					i++
+					continue
+				}
+				quote = 0
+			}
 		case quote != 0:
 			if c == quote {
 				quote = 0
 			}
 		case c == '\'' || c == '"' || c == '`':
 			quote = c
+		case c == '[' && d.dialect == SQLServer:
+			quote = '['
 		case c == '?' && i+1 < len(query) && query[i+1] == '?':
 			out.WriteByte('?')
 			i++
@@ -39,6 +51,11 @@ func (d *DB) rebind(query string) string {
 		case c == '?' && d.dialect == Postgres:
 			n++
 			out.WriteByte('$')
+			out.Write(strconv.AppendInt(numBuf[:0], int64(n), 10))
+			continue
+		case c == '?' && d.dialect == SQLServer:
+			n++
+			out.WriteString("@p")
 			out.Write(strconv.AppendInt(numBuf[:0], int64(n), 10))
 			continue
 		}
@@ -86,6 +103,22 @@ func (d Dialect) writeQuotedPart(sb *strings.Builder, part string) {
 		sb.WriteByte('*')
 		return
 	}
+	if d == SQLServer {
+		sb.WriteByte('[')
+		if strings.IndexByte(part, ']') < 0 {
+			sb.WriteString(part)
+		} else {
+			for i := 0; i < len(part); i++ {
+				c := part[i]
+				if c == ']' {
+					sb.WriteByte(']')
+				}
+				sb.WriteByte(c)
+			}
+		}
+		sb.WriteByte(']')
+		return
+	}
 	var q byte = '"'
 	if d == MySQL || d == MariaDB {
 		q = '`'
@@ -108,6 +141,12 @@ func (d Dialect) writeQuotedPart(sb *strings.Builder, part string) {
 func (d Dialect) quotePart(part string) string {
 	if part == "*" {
 		return part
+	}
+	if d == SQLServer {
+		if strings.IndexByte(part, ']') < 0 {
+			return "[" + part + "]"
+		}
+		return "[" + strings.ReplaceAll(part, "]", "]]") + "]"
 	}
 	if d == MySQL || d == MariaDB {
 		if strings.IndexByte(part, '`') < 0 {

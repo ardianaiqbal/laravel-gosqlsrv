@@ -281,7 +281,10 @@ func (q *Query) SelectSub(sub *Query, alias string) *Query {
 func (q *Query) SelectExists(sub *Query, alias string) *Query {
 	c := q.clone()
 	c.columns = append(c.columns, unnamed(func(conn *DB) (Expr, error) {
-		sql, args, err := sub.compileSelect(conn)
+		sql, args, err := sub.compileSubquery(conn)
+		if conn.dialect == SQLServer {
+			return Expr{SQL: "case when exists (" + sql + ") then cast(1 as bit) else cast(0 as bit) end as " + conn.dialect.quotePart(alias), Args: args}, err
+		}
 		return Expr{SQL: "exists (" + sql + ") as " + conn.dialect.quotePart(alias), Args: args}, err
 	}))
 
@@ -304,7 +307,7 @@ func TableSub(sub *Query, alias string) *Query {
 // (select ...) as "alias".
 func subquery(sub *Query, alias string) fragment {
 	return func(conn *DB) (Expr, error) {
-		sql, args, err := sub.compileSelect(conn)
+		sql, args, err := sub.compileSubquery(conn)
 		return Expr{SQL: "(" + sql + ") as " + conn.dialect.quotePart(alias), Args: args}, err
 	}
 }
@@ -517,7 +520,7 @@ func (d *DB) operand(value any) (Expr, error) {
 	case Expr:
 		return v, v.err
 	case *Query:
-		sql, args, err := v.compileSelect(d)
+		sql, args, err := v.compileSubquery(d)
 		return Expr{SQL: "(" + sql + ")", Args: args}, err
 	case Vector:
 		return vectorValue(d.dialect, v)
@@ -763,7 +766,7 @@ func (q *Query) WhereNotExists(sub *Query) *Query {
 
 func (q *Query) exists(operator string, sub *Query) *Query {
 	return q.add("and", func(conn *DB) (Expr, error) {
-		sql, args, err := sub.compileSelect(conn)
+		sql, args, err := sub.compileSubquery(conn)
 		return Expr{SQL: operator + " (" + sql + ")", Args: args}, err
 	})
 }
@@ -830,6 +833,16 @@ func (q *Query) distinctFrom(column string, value any, negated bool) *Query {
 		if err != nil {
 			return Expr{}, err
 		}
+		if d == SQLServer {
+			if _, isExpr := value.(Expr); !isExpr {
+				if _, isSub := value.(*Query); !isSub && isNilValue(bind(value)) {
+					if negated {
+						return Expr{SQL: left + " is null"}, nil
+					}
+					return Expr{SQL: left + " is not null"}, nil
+				}
+			}
+		}
 		operand, err := conn.operand(bind(value))
 		if err != nil {
 			return Expr{}, err
@@ -845,6 +858,10 @@ func (q *Query) distinctFrom(column string, value any, negated bool) *Query {
 			sql = left + " is " + operand.SQL
 		case d == SQLite:
 			sql = left + " is not " + operand.SQL
+		case d == SQLServer && negated:
+			sql = "exists (select " + left + " intersect select " + operand.SQL + ")"
+		case d == SQLServer:
+			sql = "not exists (select " + left + " intersect select " + operand.SQL + ")"
 		case negated:
 			sql = left + " <=> " + operand.SQL
 		default:
@@ -904,9 +921,11 @@ func (q *Query) like(boolean, column, pattern string, caseSensitive, negated boo
 			return Expr{SQL: left + "::text" + not + " ilike ?", Args: []any{pattern}}, nil
 		case d == SQLite && caseSensitive:
 			return Expr{SQL: left + not + " glob ?", Args: []any{globPattern(pattern)}}, nil
+		case d == SQLServer && caseSensitive:
+			return Expr{SQL: left + not + " like ? collate Latin1_General_BIN2", Args: []any{pattern}}, nil
 		case caseSensitive:
 			return Expr{SQL: left + not + " like ? collate utf8mb4_bin", Args: []any{pattern}}, nil
-		case d == MySQL || d == MariaDB:
+		case d == MySQL || d == MariaDB || d == SQLServer:
 			return Expr{SQL: "lower(" + left + ")" + not + " like lower(?)", Args: []any{pattern}}, nil
 		}
 
@@ -1073,6 +1092,14 @@ func (d Dialect) part(p part, sql string) string {
 			"cast(strftime('%Y', " + sql + ") as integer)",
 			"cast(strftime('%m', " + sql + ") as integer)",
 			"cast(strftime('%d', " + sql + ") as integer)",
+		}[p]
+	case SQLServer:
+		return [...]string{
+			"cast(" + sql + " as date)",
+			"cast(" + sql + " as time)",
+			"year(" + sql + ")",
+			"month(" + sql + ")",
+			"day(" + sql + ")",
 		}[p]
 	}
 
@@ -1323,8 +1350,11 @@ func (q *Query) InOrderOf(column string, values ...any) *Query {
 // function.
 func (q *Query) InRandomOrder() *Query {
 	return q.order(order{sql: func(conn *DB) (Expr, error) {
-		if conn.dialect == MySQL || conn.dialect == MariaDB {
+		switch conn.dialect {
+		case MySQL, MariaDB:
 			return Expr{SQL: "rand()"}, nil
+		case SQLServer:
+			return Expr{SQL: "newid()"}, nil
 		}
 		return Expr{SQL: "random()"}, nil
 	}})
@@ -1359,7 +1389,7 @@ func (q *Query) OrderBySubDesc(sub *Query) *Query {
 
 func (q *Query) orderBySub(sub *Query, desc bool) *Query {
 	return q.order(order{desc: desc, sql: func(conn *DB) (Expr, error) {
-		sql, args, err := sub.compileSelect(conn)
+		sql, args, err := sub.compileSubquery(conn)
 		return Expr{SQL: "(" + sql + ")" + directionSQL(desc), Args: args}, err
 	}})
 }

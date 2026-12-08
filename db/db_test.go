@@ -25,13 +25,14 @@ import (
 	"go.laravel.com/db/mysql"
 	"go.laravel.com/db/postgres"
 	"go.laravel.com/db/sqlite"
+	"go.laravel.com/db/sqlserver"
 	"go.laravel.com/internal/scope"
 	"go.laravel.com/numeric"
 	"go.laravel.com/pagination"
 	"go.laravel.com/str"
 )
 
-var drivers = []db.Driver{postgres.Driver, mysql.Driver, sqlite.Driver}
+var drivers = []db.Driver{postgres.Driver, mysql.Driver, sqlite.Driver, sqlserver.Driver}
 
 // each runs test on SQLite in memory, and on PostgreSQL, MySQL, and MariaDB's
 // dialect when LARAVEL_TEST_POSTGRES_URL and LARAVEL_TEST_MYSQL_URL are set. The
@@ -51,6 +52,7 @@ func each(t *testing.T, test func(t *testing.T, conn *db.DB)) {
 		{"postgres", os.Getenv("LARAVEL_TEST_POSTGRES_URL")},
 		{"mysql", mysqlURL},
 		{"mariadb", mariadbURL},
+		{"sqlserver", os.Getenv("LARAVEL_TEST_SQLSERVER_URL")},
 	}
 
 	for _, u := range urls {
@@ -96,19 +98,21 @@ func insert(t *testing.T, conn *db.DB, table string, values db.Values) int64 {
 }
 
 func schema(dialect db.Dialect) []string {
-	id, ref, timestamp := "integer primary key autoincrement", "integer", "datetime"
+	id, ref, body, timestamp := "integer primary key autoincrement", "integer", "text", "datetime"
 	switch dialect {
 	case db.Postgres:
 		id, ref, timestamp = "bigserial primary key", "bigint", "timestamp(0)"
 	case db.MySQL, db.MariaDB:
 		id, ref, timestamp = "bigint unsigned auto_increment primary key", "bigint unsigned", "datetime"
+	case db.SQLServer:
+		id, ref, body, timestamp = "bigint identity(1,1) primary key", "bigint", "nvarchar(max)", "datetime2"
 	}
 
 	return []string{
 		"drop table if exists dbtest_posts",
 		"drop table if exists dbtest_users",
 		"create table dbtest_users (id " + id + ", name varchar(255) not null, email varchar(255) not null unique)",
-		"create table dbtest_posts (id " + id + ", user_id " + ref + " not null references dbtest_users (id), title varchar(255) not null, body text, votes integer not null default 0, published_at " + timestamp + " null)",
+		"create table dbtest_posts (id " + id + ", user_id " + ref + " not null references dbtest_users (id), title varchar(255) not null, body " + body + ", votes integer not null default 0, published_at " + timestamp + " null)",
 	}
 }
 
@@ -700,7 +704,21 @@ func TestChunkingAJoinedQueryByAQualifiedKey(t *testing.T) {
 func joinedAuthors(t *testing.T, conn *db.DB) *db.Query {
 	t.Helper()
 	ctx := conn.Context(t.Context())
-	if err := db.Table("dbtest_users").Insert(ctx, db.Values{"id": 50, "name": "Abigail", "email": "abigail@laravel.com"}); err != nil {
+	if conn.Dialect() == db.SQLServer {
+		err := db.Transaction(ctx, func(ctx context.Context) error {
+			if _, err := db.From(ctx).Exec(ctx, "set identity_insert [dbtest_users] on"); err != nil {
+				return err
+			}
+			if err := db.Table("dbtest_users").Insert(ctx, db.Values{"id": 50, "name": "Abigail", "email": "abigail@laravel.com"}); err != nil {
+				return err
+			}
+			_, err := db.From(ctx).Exec(ctx, "set identity_insert [dbtest_users] off")
+			return err
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	} else if err := db.Table("dbtest_users").Insert(ctx, db.Values{"id": 50, "name": "Abigail", "email": "abigail@laravel.com"}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := db.Table("dbtest_posts").Where("id", ">", 1).Update(ctx, db.Values{"user_id": 50}); err != nil {
@@ -1515,13 +1533,18 @@ func TestConnectionFailuresLeaveOutTheSQL(t *testing.T) {
 	cases := []unreachable{
 		{"sqlite in a missing directory", "sqlite://" + t.TempDir() + "/missing/database.sqlite", db.ConnectionFailure},
 	}
-	for _, env := range []string{"LARAVEL_TEST_POSTGRES_URL", "LARAVEL_TEST_MYSQL_URL"} {
+	for _, env := range []string{"LARAVEL_TEST_POSTGRES_URL", "LARAVEL_TEST_MYSQL_URL", "LARAVEL_TEST_SQLSERVER_URL"} {
 		u, err := url.Parse(os.Getenv(env))
 		if err != nil || u.Host == "" {
 			continue
 		}
 		missing, refused := *u, *u
-		missing.Path = "/dbtest_missing"
+		if q := missing.Query(); q.Has("database") {
+			q.Set("database", "dbtest_missing")
+			missing.RawQuery = q.Encode()
+		} else {
+			missing.Path = "/dbtest_missing"
+		}
 		refused.Host = "127.0.0.1:1"
 		cases = append(cases,
 			unreachable{u.Scheme + " database that doesn't exist", missing.String(), db.MissingDatabase},
@@ -2199,8 +2222,11 @@ func TestPreparedStatementsTakeTurnsInATransaction(t *testing.T) {
 		ctx, cancel := context.WithTimeout(conn.Context(t.Context()), 20*time.Second)
 		defer cancel()
 		placeholder := "?"
-		if conn.Dialect() == db.Postgres {
+		switch conn.Dialect() {
+		case db.Postgres:
 			placeholder = "$1"
+		case db.SQLServer:
+			placeholder = "@p1"
 		}
 
 		err := db.Transaction(ctx, func(ctx context.Context) error {
@@ -2505,8 +2531,11 @@ func TestPreparedStatementsReachTheListener(t *testing.T) {
 			t.Cleanup(func() { _ = conn.Close() })
 			ctx := conn.Context(t.Context())
 			placeholder := "?"
-			if conn.Dialect() == db.Postgres {
+			switch conn.Dialect() {
+			case db.Postgres:
 				placeholder = "$1"
+			case db.SQLServer:
+				placeholder = "@p1"
 			}
 			for _, statement := range []string{
 				"drop table if exists dbtest_prepared",
@@ -2573,6 +2602,9 @@ func TestPreparedStatementsReachTheListener(t *testing.T) {
 			}
 
 			numbers := "with recursive n(i) as (select 1 union all select i + 1 from n where i < 1000) select i from n"
+			if conn.Dialect() == db.SQLServer {
+				numbers = "with n(i) as (select 1 union all select i + 1 from n where i < 1000) select i from n option (maxrecursion 1000)"
+			}
 			long, err := conn.PrepareContext(ctx, numbers)
 			if err != nil {
 				t.Fatal(err)
@@ -2683,6 +2715,13 @@ func TestConnectionInitRunsOnEveryNewConnection(t *testing.T) {
 			url:   os.Getenv("LARAVEL_TEST_MYSQL_URL"),
 			init:  []string{"set @laravel_init_test = 'ok'"},
 			query: "select @laravel_init_test",
+			want:  "ok",
+		},
+		{
+			name:  "sqlserver",
+			url:   os.Getenv("LARAVEL_TEST_SQLSERVER_URL"),
+			init:  []string{"exec sys.sp_set_session_context @key = N'laravel_init_test', @value = N'ok'"},
+			query: "select cast(session_context(N'laravel_init_test') as nvarchar(10))",
 			want:  "ok",
 		},
 	}

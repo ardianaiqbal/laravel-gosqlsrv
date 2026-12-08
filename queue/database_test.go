@@ -11,6 +11,7 @@ import (
 	"go.laravel.com/db/mysql"
 	"go.laravel.com/db/postgres"
 	"go.laravel.com/db/sqlite"
+	"go.laravel.com/db/sqlserver"
 	"go.laravel.com/queue"
 	"go.laravel.com/queuetest"
 )
@@ -27,12 +28,13 @@ func eachDatabase(t *testing.T, test func(t *testing.T, conn *db.DB, driver *que
 		{"sqlite", "sqlite:" + sqlitePath},
 		{"postgres", os.Getenv("LARAVEL_TEST_POSTGRES_URL")},
 		{"mysql", os.Getenv("LARAVEL_TEST_MYSQL_URL")},
+		{"sqlserver", os.Getenv("LARAVEL_TEST_SQLSERVER_URL")},
 	} {
 		t.Run(u.name, func(t *testing.T) {
 			if u.url == "" {
 				t.Skip("no database URL is set")
 			}
-			conn, err := db.Open(db.Config{URL: u.url}, sqlite.Driver, postgres.Driver, mysql.Driver)
+			conn, err := db.Open(db.Config{URL: u.url}, sqlite.Driver, postgres.Driver, mysql.Driver, sqlserver.Driver)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -44,6 +46,8 @@ func eachDatabase(t *testing.T, test func(t *testing.T, conn *db.DB, driver *que
 				create = "create table " + testJobsTable + " (id bigserial primary key, queue varchar(255) not null, payload text not null, attempts integer not null default 0, reserved_at timestamp(6), available_at timestamp(6) not null, created_at timestamp(6) not null)"
 			case db.MySQL, db.MariaDB:
 				create = "create table " + testJobsTable + " (id bigint auto_increment primary key, queue varchar(255) not null, payload longtext not null, attempts int not null default 0, reserved_at datetime(6) null, available_at datetime(6) not null, created_at datetime(6) not null, index queuetest_jobs_queue_id_index (queue, id))"
+			case db.SQLServer:
+				create = "create table " + testJobsTable + " (id bigint identity(1,1) primary key, queue nvarchar(255) not null, payload nvarchar(max) not null, attempts int not null default 0, reserved_at datetime2(6) null, available_at datetime2(6) not null, created_at datetime2(6) not null, index queuetest_jobs_queue_id_index (queue, id))"
 			default:
 				create = "create table " + testJobsTable + " (id integer primary key autoincrement, queue varchar(255) not null, payload text not null, attempts integer not null default 0, reserved_at datetime, available_at datetime not null, created_at datetime not null)"
 			}
@@ -107,13 +111,17 @@ func TestDatabaseDriverSkipsLockedJobs(t *testing.T) {
 			}
 		}()
 
+		type lockedRow struct {
+			ID      int64
+			Payload string
+		}
 		locked, err := db.Table(testJobsTable).On(tx).
-			Select("id").
+			Select("id", "payload").
 			Where("queue", "=", "locked").
 			OrderBy("id").
 			Limit(1).
 			LockForUpdate().
-			Get[int64](ctx)
+			Get[lockedRow](ctx)
 		if err != nil || len(locked) != 1 {
 			t.Fatalf("LockForUpdate returned %v, %v, want 1 row", locked, err)
 		}

@@ -754,7 +754,11 @@ func TestMorphsKeepWorkingAfterAColumnIsAdded(t *testing.T) {
 		runChecks("before")
 
 		for _, table := range []string{"morphtest_episodes", "morphtest_videos", "morphtest_remarks"} {
-			if _, err := conn.Exec(ctx, "alter table "+table+" add column extra_note varchar(255) null"); err != nil {
+			stmt := "alter table " + table + " add column extra_note varchar(255) null"
+			if conn.Dialect() == db.SQLServer {
+				stmt = "alter table " + table + " add extra_note varchar(255) null"
+			}
+			if _, err := conn.Exec(ctx, stmt); err != nil {
 				t.Fatalf("alter table %s: %v", table, err)
 			}
 		}

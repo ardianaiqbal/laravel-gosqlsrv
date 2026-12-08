@@ -14,6 +14,7 @@ import (
 	"go.laravel.com/db/mysql"
 	"go.laravel.com/db/postgres"
 	"go.laravel.com/db/sqlite"
+	"go.laravel.com/db/sqlserver"
 	"go.laravel.com/feature"
 )
 
@@ -42,6 +43,7 @@ func databases(t *testing.T) []struct{ name, url string } {
 		{"sqlite", "sqlite://" + t.TempDir() + "/features.sqlite"},
 		{"postgres", os.Getenv("LARAVEL_TEST_POSTGRES_URL")},
 		{"mysql", os.Getenv("LARAVEL_TEST_MYSQL_URL")},
+		{"sqlserver", os.Getenv("LARAVEL_TEST_SQLSERVER_URL")},
 	}
 }
 
@@ -50,7 +52,7 @@ func databases(t *testing.T) []struct{ name, url string } {
 func databaseStore(t *testing.T, url string) (*db.DB, *feature.DatabaseStore) {
 	t.Helper()
 
-	conn, err := db.Open(db.Config{URL: url}, postgres.Driver, mysql.Driver, sqlite.Driver)
+	conn, err := db.Open(db.Config{URL: url}, postgres.Driver, mysql.Driver, sqlite.Driver, sqlserver.Driver)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -19,6 +19,7 @@ import (
 	"go.laravel.com/db/mysql"
 	"go.laravel.com/db/postgres"
 	"go.laravel.com/db/sqlite"
+	"go.laravel.com/db/sqlserver"
 	"go.laravel.com/laraveltest"
 	"go.laravel.com/model"
 	"go.laravel.com/routing"
@@ -187,9 +188,10 @@ func TestAnApplicationWithoutTheURLsDriverDoesntStart(t *testing.T) {
 
 func TestHandlersQueryNamedConnections(t *testing.T) {
 	urls := map[string]string{
-		"sqlite":   "sqlite::memory:",
-		"postgres": os.Getenv("LARAVEL_TEST_POSTGRES_URL"),
-		"mysql":    os.Getenv("LARAVEL_TEST_MYSQL_URL"),
+		"sqlite":    "sqlite::memory:",
+		"postgres":  os.Getenv("LARAVEL_TEST_POSTGRES_URL"),
+		"mysql":     os.Getenv("LARAVEL_TEST_MYSQL_URL"),
+		"sqlserver": os.Getenv("LARAVEL_TEST_SQLSERVER_URL"),
 	}
 	for name, url := range urls {
 		t.Run(name, func(t *testing.T) {
@@ -208,7 +210,7 @@ func TestHandlersQueryNamedConnections(t *testing.T) {
 			}
 			options := laravel.Options{
 				Routes:  laravel.Routes{API: func(route *routing.Router, _ *config.Config) { route.Get("/report", report) }},
-				Drivers: []db.Driver{sqlite.Driver, postgres.Driver, mysql.Driver},
+				Drivers: []db.Driver{sqlite.Driver, postgres.Driver, mysql.Driver, sqlserver.Driver},
 				Config:  laraveltest.Config(),
 			}
 			options.Config.Database.URL = "sqlite::memory:"

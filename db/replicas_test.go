@@ -199,7 +199,11 @@ func endpoints(t *testing.T) map[string]map[string]string {
 	t.Helper()
 
 	servers := map[string]map[string]string{}
-	for name, env := range map[string]string{"postgres": "LARAVEL_TEST_POSTGRES_URL", "mysql": "LARAVEL_TEST_MYSQL_URL"} {
+	for name, env := range map[string]string{
+		"postgres":  "LARAVEL_TEST_POSTGRES_URL",
+		"mysql":     "LARAVEL_TEST_MYSQL_URL",
+		"sqlserver": "LARAVEL_TEST_SQLSERVER_URL",
+	} {
 		u, err := url.Parse(os.Getenv(env))
 		if err != nil || u.Host == "" {
 			continue
@@ -207,7 +211,12 @@ func endpoints(t *testing.T) map[string]map[string]string {
 		servers[name] = map[string]string{}
 		for _, database := range []string{"base", "writer", "replica"} {
 			endpoint := *u
-			endpoint.Path = "/dbtest_" + database
+			if q := endpoint.Query(); q.Has("database") {
+				q.Set("database", "dbtest_"+database)
+				endpoint.RawQuery = q.Encode()
+			} else {
+				endpoint.Path = "/dbtest_" + database
+			}
 			servers[name][database] = endpoint.String()
 			cfg := db.Config{URL: endpoint.String()}
 			conn := open(t, cfg.URL)

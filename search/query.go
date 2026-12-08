@@ -434,10 +434,14 @@ func (b *Builder[T]) database(ctx context.Context, ix *index) *model.Builder[T] 
 		q = matching(q, ix, b.terms, dialect)
 	}
 
-	if columns := ix.fullText(); !blank && len(b.orders) == 0 && len(columns) > 0 && dialect != db.SQLite {
+	if columns := ix.fullText(); !blank && len(b.orders) == 0 && len(columns) > 0 && dialect != db.SQLite && dialect != db.SQLServer {
 		q = q.OrderByRelevance(db.FullText{Columns: columns, Terms: b.terms})
 	}
+	hasKeyOrder := false
 	for _, o := range b.orders {
+		if o.Column == ix.Key.Column {
+			hasKeyOrder = true
+		}
 		if o.Desc {
 			q = q.OrderByDesc(o.Column)
 		} else {
@@ -445,7 +449,9 @@ func (b *Builder[T]) database(ctx context.Context, ix *index) *model.Builder[T] 
 		}
 	}
 	// Matches that tie stay on the same page from one request to the next.
-	q = q.OrderByDesc(ix.Key.Column)
+	if !hasKeyOrder {
+		q = q.OrderByDesc(ix.Key.Column)
+	}
 
 	return q.With(b.with...)
 }
@@ -490,12 +496,15 @@ func indexedQuery[T any]() *model.Builder[T] {
 // SQLite matches with like instead. The terms' %, _, and \ match as typed.
 func matching[T any](q *model.Builder[T], ix *index, terms string, dialect db.Dialect) *model.Builder[T] {
 	escaped := likeEscaper.Replace(terms)
+	if dialect == db.SQLServer {
+		escaped = sqlServerLikeEscaper.Replace(terms)
+	}
 	var likes []Field
 	var fullText []string
 	for _, f := range ix.Fields {
 		switch {
 		case f.Match == NoMatch, !ix.columns[f.Column]:
-		case f.Match == FullText && dialect != db.SQLite:
+		case f.Match == FullText && dialect != db.SQLite && dialect != db.SQLServer:
 			fullText = append(fullText, f.Column)
 		default:
 			likes = append(likes, f)
@@ -544,6 +553,8 @@ const likeEscape = `\`
 // likeEscaper escapes the characters a like pattern gives a meaning to.
 var likeEscaper = strings.NewReplacer(likeEscape, likeEscape+likeEscape, "%", likeEscape+"%", "_", likeEscape+"_")
 
+var sqlServerLikeEscaper = strings.NewReplacer(likeEscape, likeEscape+likeEscape, "%", likeEscape+"%", "_", likeEscape+"_", "[", likeEscape+"[")
+
 // like returns a condition that column matches a pattern, ignoring case,
 // with the pattern and the escape character as its arguments.
 func like(dialect db.Dialect, column string) string {
@@ -551,7 +562,7 @@ func like(dialect db.Dialect, column string) string {
 	switch dialect {
 	case db.Postgres:
 		return column + " ilike ? escape ?"
-	case db.MySQL, db.MariaDB:
+	case db.MySQL, db.MariaDB, db.SQLServer:
 		return "lower(" + column + ") like lower(?) escape ?"
 	}
 

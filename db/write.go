@@ -33,6 +33,8 @@ func (q *Query) InsertOrIgnore(ctx context.Context, rows ...Values) (int64, erro
 		return q.insert(ctx, "insert ignore into", "", rows)
 	case SQLite:
 		return q.insert(ctx, "insert or ignore into", "", rows)
+	case SQLServer:
+		return q.insertOrIgnoreSQLServer(ctx, conn, rows)
 	}
 
 	return q.insert(ctx, "insert into", " on conflict do nothing", rows)
@@ -42,6 +44,20 @@ func (q *Query) InsertOrIgnore(ctx context.Context, rows ...Values) (int64, erro
 // MySQL and MariaDB, id must be the table's auto-increment column.
 func (q *Query) InsertGetID(ctx context.Context, values Values) (int64, error) {
 	conn := q.conn(ctx)
+	if conn.dialect == SQLServer {
+		sql, args, err := q.insertSQLWithOutput(conn, "insert into", "output inserted."+conn.quote("id"), nil, []Values{values})
+		if err != nil {
+			return 0, err
+		}
+		rows, err := conn.rows(ctx, statementHold, conn.rebind(sql), args...)
+		if err != nil {
+			return 0, err
+		}
+		var id int64
+		err = scanOne(rows, &id, source{table: q.table})
+		return id, err
+	}
+
 	sql, args, err := q.insertSQL(conn, "insert into", []Values{values})
 	if err != nil {
 		return 0, err
@@ -127,6 +143,9 @@ func (q *Query) upsert(ctx context.Context, rows []Values, unique []string, upda
 	if len(rows) == 0 {
 		return 0, nil
 	}
+	if conn.dialect == SQLServer {
+		return q.upsertSQLServer(ctx, conn, rows, unique, update)
+	}
 	sql, args, err := q.insertSQL(conn, "insert into", rows)
 	if err != nil {
 		return 0, err
@@ -201,6 +220,8 @@ func (d *DB) resolveExcluded(expr Expr) (Expr, error) {
 			args[i] = Expr{SQL: d.quote(mysqlUpsertAlias + "." + string(column))}
 		case MariaDB:
 			args[i] = Expr{SQL: "values(" + d.quote(string(column)) + ")"}
+		case SQLServer:
+			args[i] = Expr{SQL: d.quote(mysqlUpsertAlias + "." + string(column))}
 		default:
 			args[i] = Expr{SQL: d.quote("excluded." + string(column))}
 		}
@@ -224,22 +245,18 @@ func (q *Query) insert(ctx context.Context, verb, suffix string, rows []Values) 
 }
 
 func (q *Query) insertSQL(conn *DB, verb string, rows []Values) (string, []any, error) {
-	if err := q.writable(); err != nil {
+	return q.insertSQLWithOutput(conn, verb, "", nil, rows)
+}
+
+func (q *Query) insertSQLWithOutput(conn *DB, verb, output string, outputArgs []any, rows []Values) (string, []any, error) {
+	columns, resolved, err := q.prepareInsert(rows)
+	if err != nil {
 		return "", nil, err
-	}
-	rows = resolveRows(rows)
-	columns := make([]string, 0, len(rows[0]))
-	for column := range rows[0] {
-		columns = append(columns, column)
-	}
-	slices.Sort(columns)
-	if len(columns) == 0 {
-		return "", nil, errors.New("db: an insert needs at least one column")
 	}
 
 	d := conn.dialect
 	var sb strings.Builder
-	sb.Grow(len(verb) + len(q.table) + len(columns)*16 + len(rows)*len(columns)*4 + 32)
+	sb.Grow(len(verb) + len(q.table) + len(output) + len(columns)*16 + len(resolved)*len(columns)*4 + 32)
 	sb.WriteString(verb)
 	sb.WriteByte(' ')
 	d.writeQuoted(&sb, q.into(d))
@@ -250,27 +267,26 @@ func (q *Query) insertSQL(conn *DB, verb string, rows []Values) (string, []any, 
 		}
 		d.writeQuoted(&sb, col)
 	}
-	sb.WriteString(") values ")
+	sb.WriteByte(')')
+	if output != "" {
+		sb.WriteByte(' ')
+		sb.WriteString(output)
+	}
+	sb.WriteString(" values ")
 
-	args := make([]any, 0, len(rows)*len(columns))
-	for i, row := range rows {
-		if len(row) != len(columns) {
-			return "", nil, fmt.Errorf("db: every inserted row needs the same columns, but row %d has %d and row 0 has %d", i, len(row), len(columns))
-		}
+	args := make([]any, 0, len(outputArgs)+len(resolved)*len(columns))
+	args = append(args, outputArgs...)
+	for i, row := range resolved {
 		if i > 0 {
 			sb.WriteString(", ")
 		}
 		sb.WriteByte('(')
 		for j, column := range columns {
-			value, ok := row[column]
-			if !ok {
-				return "", nil, fmt.Errorf("db: every inserted row needs the same columns, but row %d has no %s", i, column)
-			}
 			if j > 0 {
 				sb.WriteString(", ")
 			}
 			var err error
-			if args, err = writeOperand(&sb, args, conn, value); err != nil {
+			if args, err = writeOperand(&sb, args, conn, row[column]); err != nil {
 				return "", nil, err
 			}
 		}
@@ -280,10 +296,185 @@ func (q *Query) insertSQL(conn *DB, verb string, rows []Values) (string, []any, 
 	return sb.String(), args, nil
 }
 
-// into returns the table an insert writes to. MySQL and MariaDB refuse an
-// alias there, so they leave out the alias of a table such as "users as u".
+func (q *Query) prepareInsert(rows []Values) ([]string, []Values, error) {
+	if err := q.writable(); err != nil {
+		return nil, nil, err
+	}
+	rows = resolveRows(rows)
+	columns := make([]string, 0, len(rows[0]))
+	for column := range rows[0] {
+		columns = append(columns, column)
+	}
+	slices.Sort(columns)
+	if len(columns) == 0 {
+		return nil, nil, errors.New("db: an insert needs at least one column")
+	}
+	for i, row := range rows {
+		if len(row) != len(columns) {
+			return nil, nil, fmt.Errorf("db: every inserted row needs the same columns, but row %d has %d and row 0 has %d", i, len(row), len(columns))
+		}
+		for _, column := range columns {
+			if _, ok := row[column]; !ok {
+				return nil, nil, fmt.Errorf("db: every inserted row needs the same columns, but row %d has no %s", i, column)
+			}
+		}
+	}
+
+	return columns, rows, nil
+}
+
+func (q *Query) insertOrIgnoreSQLServer(ctx context.Context, conn *DB, rows []Values) (int64, error) {
+	if len(rows) == 0 {
+		return 0, nil
+	}
+	columns, resolved, err := q.prepareInsert(rows)
+	if err != nil {
+		return 0, err
+	}
+
+	table := conn.quote(q.into(SQLServer))
+	colList := conn.quoteAll(columns)
+	batchSize := max(1, 2000/len(columns))
+	var total int64
+
+	for chunk := range slices.Chunk(resolved, batchSize) {
+		var sb strings.Builder
+		sb.WriteString("set nocount on; declare @laravel_inserted bigint = 0; ")
+		args := make([]any, 0, len(chunk)*len(columns))
+		for _, row := range chunk {
+			sb.WriteString("begin try insert into ")
+			sb.WriteString(table)
+			sb.WriteString(" (")
+			sb.WriteString(colList)
+			sb.WriteString(") values (")
+			for j, column := range columns {
+				if j > 0 {
+					sb.WriteString(", ")
+				}
+				if args, err = writeOperand(&sb, args, conn, row[column]); err != nil {
+					return 0, err
+				}
+			}
+			sb.WriteString("); set @laravel_inserted += @@rowcount; end try begin catch if error_number() not in (2601, 2627) throw; end catch; ")
+		}
+		sb.WriteString("select @laravel_inserted;")
+
+		resRows, err := conn.rows(ctx, statementHold, conn.rebind(sb.String()), args...)
+		if err != nil {
+			return 0, err
+		}
+		var inserted int64
+		if err := scanOne(resRows, &inserted, source{table: q.table}); err != nil {
+			return 0, err
+		}
+		total += inserted
+	}
+
+	return total, nil
+}
+
+func (q *Query) upsertSQLServer(ctx context.Context, conn *DB, rows []Values, unique []string, update []upsertSet) (int64, error) {
+	if len(unique) == 0 {
+		return 0, errors.New("db: Upsert on SQL Server needs at least one unique column")
+	}
+	columns, resolved, err := q.prepareInsert(rows)
+	if err != nil {
+		return 0, err
+	}
+
+	sets := make([]string, len(update))
+	var updateArgs []any
+	for i, set := range update {
+		value, err := conn.operand(set.value)
+		if err != nil {
+			return 0, err
+		}
+		value, err = conn.resolveExcluded(value)
+		if err != nil {
+			return 0, err
+		}
+		sets[i] = conn.quote(set.column) + " = " + value.SQL
+		updateArgs = append(updateArgs, value.Args...)
+	}
+
+	table := conn.quote(q.into(SQLServer))
+	sourceAlias := conn.quote(mysqlUpsertAlias)
+	colList := conn.quoteAll(columns)
+
+	var onParts []string
+	allUnique := true
+	for _, u := range unique {
+		if !slices.Contains(columns, u) {
+			allUnique = false
+			break
+		}
+		onParts = append(onParts, table+"."+conn.quote(u)+" = "+sourceAlias+"."+conn.quote(u))
+	}
+	if !allUnique {
+		onParts = []string{"1 = 0"}
+	}
+	var insertVals []string
+	for _, col := range columns {
+		insertVals = append(insertVals, sourceAlias+"."+conn.quote(col))
+	}
+
+	batchSize := min(1000, max(1, (2000-len(updateArgs))/len(columns)))
+	var total int64
+
+	for chunk := range slices.Chunk(resolved, batchSize) {
+		var sb strings.Builder
+		sb.WriteString("merge into ")
+		sb.WriteString(table)
+		sb.WriteString(" with (holdlock) using (values ")
+		args := make([]any, 0, len(chunk)*len(columns)+len(updateArgs))
+		for i, row := range chunk {
+			if i > 0 {
+				sb.WriteString(", ")
+			}
+			sb.WriteByte('(')
+			for j, col := range columns {
+				if j > 0 {
+					sb.WriteString(", ")
+				}
+				if args, err = writeOperand(&sb, args, conn, row[col]); err != nil {
+					return 0, err
+				}
+			}
+			sb.WriteByte(')')
+		}
+		sb.WriteString(") as ")
+		sb.WriteString(sourceAlias)
+		sb.WriteString(" (")
+		sb.WriteString(colList)
+		sb.WriteString(") on (")
+		sb.WriteString(strings.Join(onParts, " and "))
+		sb.WriteByte(')')
+		if len(sets) > 0 {
+			sb.WriteString(" when matched then update set ")
+			sb.WriteString(strings.Join(sets, ", "))
+			args = append(args, updateArgs...)
+		}
+		sb.WriteString(" when not matched then insert (")
+		sb.WriteString(colList)
+		sb.WriteString(") values (")
+		sb.WriteString(strings.Join(insertVals, ", "))
+		sb.WriteString(");")
+
+		n, err := affected(ctx, conn, sb.String(), args)
+		if err != nil {
+			return 0, err
+		}
+		total += n
+	}
+
+	return total, nil
+}
+
+// into returns the table an insert writes to. MySQL, MariaDB, and SQL Server
+// refuse an alias there, so they leave out the alias of a table such as
+// "users as u".
 func (q *Query) into(d Dialect) string {
-	if d == MySQL || d == MariaDB {
+	if d == MySQL || d == MariaDB || d == SQLServer {
 		return q.tableName()
 	}
 
@@ -328,7 +519,7 @@ func (q *Query) Update(ctx context.Context, values Values) (int64, error) {
 	if len(values) == 0 {
 		return 0, nil
 	}
-	statement, args, err := q.updateSQL(conn, values)
+	statement, args, err := q.updateSQL(conn, values, "", nil)
 	if err != nil {
 		return 0, err
 	}
@@ -337,8 +528,8 @@ func (q *Query) Update(ctx context.Context, values Values) (int64, error) {
 }
 
 // updateSQL returns the update statement that sets values on the matching
-// rows.
-func (q *Query) updateSQL(conn *DB, values Values) (string, []any, error) {
+// rows, with an optional SQL Server OUTPUT clause placed before FROM/WHERE.
+func (q *Query) updateSQL(conn *DB, values Values, output string, outputArgs []any) (string, []any, error) {
 	// Writes to the keys of one JSON column set the column once.
 	var writes map[string][]jsonWrite
 	var paths map[string]jsonPath
@@ -367,12 +558,17 @@ func (q *Query) updateSQL(conn *DB, values Values) (string, []any, error) {
 
 	d := conn.dialect
 	var sb strings.Builder
-	sb.Grow(len(q.table) + len(columns)*20 + 32)
+	sb.Grow(len(q.table) + len(output) + len(columns)*20 + 32)
 	sb.WriteString("update ")
-	d.writeQuoted(&sb, q.table)
+	tableName, alias, hasAlias := cutAlias(q.table)
+	if d == SQLServer && hasAlias {
+		d.writeQuoted(&sb, alias)
+	} else {
+		d.writeQuoted(&sb, q.table)
+	}
 	sb.WriteString(" set ")
 
-	args := make([]any, 0, len(columns)+len(q.wheres))
+	args := make([]any, 0, len(columns)+len(outputArgs)+len(q.wheres))
 	first := true
 	for _, column := range columns {
 		if paths != nil {
@@ -404,6 +600,17 @@ func (q *Query) updateSQL(conn *DB, values Values) (string, []any, error) {
 		if args, err = writeOperand(&sb, args, conn, values[column]); err != nil {
 			return "", nil, err
 		}
+	}
+	if output != "" {
+		sb.WriteByte(' ')
+		sb.WriteString(output)
+		args = append(args, outputArgs...)
+	}
+	if d == SQLServer && hasAlias {
+		sb.WriteString(" from ")
+		d.writeQuoted(&sb, tableName)
+		sb.WriteString(" as ")
+		d.writeQuotedPart(&sb, alias)
 	}
 
 	return q.writeSQL(conn, sb.String(), args)
@@ -444,12 +651,24 @@ type Number interface {
 // offsets.
 func (q *Query) Delete(ctx context.Context) (int64, error) {
 	conn := q.conn(ctx)
-	statement, args, err := q.writeSQL(conn, "delete from "+conn.quote(q.table), nil)
+	prefix, fromSuffix := q.deleteParts(conn)
+	statement, args, err := q.writeSQL(conn, prefix+fromSuffix, nil)
 	if err != nil {
 		return 0, err
 	}
 
 	return affected(ctx, conn, statement, args)
+}
+
+func (q *Query) deleteParts(conn *DB) (prefix, fromSuffix string) {
+	d := conn.dialect
+	if d == SQLServer {
+		if name, alias, ok := cutAlias(q.table); ok {
+			return "delete " + d.quotePart(alias), " from " + d.Quote(name) + " as " + d.quotePart(alias)
+		}
+	}
+
+	return "delete from " + d.Quote(q.table), ""
 }
 
 // Truncate deletes every row in the table and resets its auto-increment
@@ -578,6 +797,17 @@ func (q *Query) InsertReturningInto(ctx context.Context, dst any, rows ...Values
 	if len(rows) == 0 {
 		return errors.New("db: InsertReturning needs at least one row")
 	}
+	if conn.dialect == SQLServer {
+		output, outputArgs, err := q.sqlServerOutput(conn, "inserted")
+		if err != nil {
+			return err
+		}
+		sql, args, err := q.insertSQLWithOutput(conn, "insert into", output, outputArgs, rows)
+		if err != nil {
+			return err
+		}
+		return q.scanReturning(ctx, conn, sql, args, dst)
+	}
 	sql, args, err := q.insertSQL(conn, "insert into", rows)
 	if err != nil {
 		return err
@@ -609,7 +839,18 @@ func (q *Query) UpdateReturningInto(ctx context.Context, dst any, values Values)
 	if len(values) == 0 {
 		return errors.New("db: UpdateReturning needs at least one column to update")
 	}
-	sql, args, err := q.updateSQL(conn, values)
+	if conn.dialect == SQLServer {
+		output, outputArgs, err := q.sqlServerOutput(conn, "inserted")
+		if err != nil {
+			return err
+		}
+		sql, args, err := q.updateSQL(conn, values, output, outputArgs)
+		if err != nil {
+			return err
+		}
+		return q.scanReturning(ctx, conn, sql, args, dst)
+	}
+	sql, args, err := q.updateSQL(conn, values, "", nil)
 	if err != nil {
 		return err
 	}
@@ -695,12 +936,95 @@ func (q *Query) DeleteReturning[T any](ctx context.Context) (T, error) {
 // dst, following the same scanning rules as [Query.DeleteReturning].
 func (q *Query) DeleteReturningInto(ctx context.Context, dst any) error {
 	conn := q.conn(ctx)
+	if conn.dialect == SQLServer {
+		output, outputArgs, err := q.sqlServerOutput(conn, "deleted")
+		if err != nil {
+			return err
+		}
+		prefix, fromSuffix := q.deleteParts(conn)
+		sql, args, err := q.writeSQL(conn, prefix+" "+output+fromSuffix, outputArgs)
+		if err != nil {
+			return err
+		}
+		return q.scanReturning(ctx, conn, sql, args, dst)
+	}
 	sql, args, err := q.writeSQL(conn, "delete from "+conn.quote(q.table), nil)
 	if err != nil {
 		return err
 	}
 
 	return q.returning(ctx, conn, "delete", sql, args, dst)
+}
+
+func (q *Query) sqlServerOutput(conn *DB, target string) (string, []any, error) {
+	if len(q.columns) == 0 {
+		return "output " + target + ".*", nil, nil
+	}
+	var sb strings.Builder
+	var args []any
+	sb.WriteString("output ")
+	for i, col := range q.columns {
+		if i > 0 {
+			sb.WriteString(", ")
+		}
+		if col.sql == nil {
+			if strings.Contains(col.name, "->") {
+				colRef := col.name
+				var alias string
+				if name, a, ok := cutAlias(colRef); ok {
+					colRef, alias = name, a
+				}
+				path, err := parseColumn(withoutTable(colRef))
+				if err != nil {
+					return "", nil, err
+				}
+				sb.WriteString("json_value(")
+				sb.WriteString(target)
+				sb.WriteByte('.')
+				sb.WriteString(SQLServer.Quote(path.column))
+				sb.WriteString(", ")
+				sb.WriteString(pathLiteral(path.steps))
+				sb.WriteByte(')')
+				if alias != "" {
+					sb.WriteString(" as ")
+					sb.WriteString(SQLServer.quotePart(alias))
+				}
+			} else {
+				name, alias, hasAlias := cutAlias(col.name)
+				if !hasAlias {
+					name = col.name
+				}
+				sb.WriteString(target)
+				sb.WriteByte('.')
+				sb.WriteString(SQLServer.Quote(withoutTable(name)))
+				if hasAlias {
+					sb.WriteString(" as ")
+					sb.WriteString(SQLServer.quotePart(alias))
+				}
+			}
+			continue
+		}
+		expr, err := col.sql(conn)
+		if err != nil {
+			return "", nil, err
+		}
+		sb.WriteString(expr.SQL)
+		args = append(args, expr.Args...)
+	}
+
+	return sb.String(), args, nil
+}
+
+func (q *Query) scanReturning(ctx context.Context, conn *DB, statement string, args []any, dst any) error {
+	rows, err := conn.rows(ctx, statementHold, conn.rebind(statement), args...)
+	if err != nil {
+		return err
+	}
+	if target := reflect.TypeOf(dst); target.Kind() == reflect.Pointer && target.Elem().Kind() == reflect.Slice && target.Elem() != bytesType {
+		return scanAll(rows, dst, q.source(conn))
+	}
+
+	return scanOne(rows, dst, q.source(conn))
 }
 
 // returning runs a write with a returning clause of the query's columns,
@@ -743,15 +1067,7 @@ func (q *Query) returning(ctx context.Context, conn *DB, verb, statement string,
 		}
 	}
 
-	rows, err := conn.rows(ctx, statementHold, conn.rebind(sb.String()), args...)
-	if err != nil {
-		return err
-	}
-	if target := reflect.TypeOf(dst); target.Kind() == reflect.Pointer && target.Elem().Kind() == reflect.Slice && target.Elem() != bytesType {
-		return scanAll(rows, dst, q.source(conn))
-	}
-
-	return scanOne(rows, dst, q.source(conn))
+	return q.scanReturning(ctx, conn, sb.String(), args, dst)
 }
 
 var bytesType = reflect.TypeFor[[]byte]()
@@ -767,6 +1083,8 @@ func databaseName(d Dialect) string {
 		return "MariaDB"
 	case SQLite:
 		return "SQLite"
+	case SQLServer:
+		return "SQL Server"
 	}
 
 	return ""
