@@ -26,6 +26,14 @@ jobs:
           MYSQL_DATABASE: laravel
         ports: ["3306:3306"]
         options: --health-cmd "mysqladmin ping -ppassword" --health-interval 5s --health-timeout 5s --health-retries 20
+      sqlserver:
+        image: mcr.microsoft.com/mssql/server:2022-latest
+        env:
+          ACCEPT_EULA: "Y"
+          MSSQL_SA_PASSWORD: Password123_
+          MSSQL_PID: Developer
+        ports: ["1433:1433"]
+        options: --health-cmd "/opt/mssql-tools18/bin/sqlcmd -S 127.0.0.1 -U sa -P Password123_ -C -Q 'SELECT 1'" --health-start-period 10s --health-interval 5s --health-timeout 5s --health-retries 20
       redis:
         image: redis:7
         ports: ["6379:6379"]
@@ -36,6 +44,7 @@ jobs:
     env:
       LARAVEL_TEST_POSTGRES_URL: postgres://postgres:password@127.0.0.1:5432/laravel
       LARAVEL_TEST_MYSQL_URL: mysql://root:password@127.0.0.1:3306/laravel
+      LARAVEL_TEST_SQLSERVER_URL: sqlserver://sa:Password123_@127.0.0.1:1433/laravel?encrypt=disable&TrustServerCertificate=true
       LARAVEL_TEST_S3_URL: http://minio:password@127.0.0.1:9000/laravel
       LARAVEL_TEST_REDIS_URL: redis://127.0.0.1:6379
       LARAVEL_TEST_SQS_URL: http://127.0.0.1:9324
@@ -43,6 +52,13 @@ jobs:
       # MinIO needs a command, which a service container can't take. Docker
       # Hub no longer has MinIO's own image, so this is pgsty's build of it.
       - run: docker run -d -p 9000:9000 -e MINIO_ROOT_USER=minio -e MINIO_ROOT_PASSWORD=password pgsty/minio:RELEASE.2026-08-04T00-00-00Z server /data
+      # SQL Server has no environment variable to pre-create a database, and
+      # enabling READ_COMMITTED_SNAPSHOT keeps concurrent read transactions from
+      # blocking on uncommitted writes.
+      - run: |
+          cid=$(docker ps -q --filter ancestor=mcr.microsoft.com/mssql/server:2022-latest | head -n 1)
+          test -n "$cid"
+          docker exec "$cid" /opt/mssql-tools18/bin/sqlcmd -S 127.0.0.1 -U sa -P Password123_ -C -Q "IF DB_ID(N'laravel') IS NULL CREATE DATABASE [laravel]; ALTER DATABASE [laravel] SET READ_COMMITTED_SNAPSHOT ON;"
       # The schema dump tests run each database's command-line client, and
       # pg_dump must be at least as new as the PostgreSQL 18 server.
       - run: sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y && sudo apt-get install -y postgresql-client-18 sqlite3 mysql-client

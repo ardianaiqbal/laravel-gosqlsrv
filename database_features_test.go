@@ -90,7 +90,7 @@ func createFeatureTables(t *testing.T, conn *db.DB) {
 		"drop table if exists apptest_cache_locks",
 		"create table apptest_teams (id " + id + ", name varchar(255) not null, archived_at varchar(255) null)",
 		"create table apptest_users (id " + id + ", email varchar(255) not null unique)",
-		"create table apptest_sessions (id varchar(255) primary key, user_id bigint null, ip_address varchar(45) null, user_agent text null, payload " + text + " not null, last_activity " + datetime + " not null)",
+		"create table apptest_sessions (id varchar(255) primary key, user_id bigint null, ip_address varchar(45) null, user_agent " + text + " null, payload " + text + " not null, last_activity " + datetime + " not null)",
 		"create table apptest_cache (" + key + " varchar(255) primary key, value " + text + " not null, expiration " + datetime + " not null)",
 		"create table apptest_cache_locks (" + key + " varchar(255) primary key, owner varchar(255) not null, expiration " + datetime + " not null)",
 		"insert into apptest_teams (name) values ('Laravel')",

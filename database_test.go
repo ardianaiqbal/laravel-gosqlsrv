@@ -188,7 +188,7 @@ func TestAnApplicationWithoutTheURLsDriverDoesntStart(t *testing.T) {
 
 func TestHandlersQueryNamedConnections(t *testing.T) {
 	urls := map[string]string{
-		"sqlite":   "sqlite::memory:",
+		"sqlite":    "sqlite::memory:",
 		"postgres":  os.Getenv("LARAVEL_TEST_POSTGRES_URL"),
 		"mysql":     os.Getenv("LARAVEL_TEST_MYSQL_URL"),
 		"sqlserver": os.Getenv("LARAVEL_TEST_SQLSERVER_URL"),

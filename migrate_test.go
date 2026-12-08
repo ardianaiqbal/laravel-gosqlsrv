@@ -467,7 +467,21 @@ func TestSchemaDumpPrunesTheMigrationsAndMigrateLoadsTheDump(t *testing.T) {
 		if err != nil || len(ran) != 2 || ran[0].Batch != 1 || ran[1].Migration != "2026_11_10_130000_create_posts_table" || ran[1].Batch != 2 {
 			t.Errorf("the migrations table holds %+v (%v)", ran, err)
 		}
-		if err := db.Table("users").Insert(app.Context(t.Context()), db.Values{"id": 1}); err != nil {
+		appCtx := app.Context(t.Context())
+		if db.From(appCtx).Dialect() == db.SQLServer {
+			if err := db.Transaction(appCtx, func(ctx context.Context) error {
+				if _, err := db.From(ctx).Exec(ctx, "set identity_insert [users] on"); err != nil {
+					return err
+				}
+				if err := db.Table("users").Insert(ctx, db.Values{"id": 1}); err != nil {
+					return err
+				}
+				_, err := db.From(ctx).Exec(ctx, "set identity_insert [users] off")
+				return err
+			}); err != nil {
+				t.Errorf("the dump's users table: %v", err)
+			}
+		} else if err := db.Table("users").Insert(appCtx, db.Values{"id": 1}); err != nil {
 			t.Errorf("the dump's users table: %v", err)
 		}
 
